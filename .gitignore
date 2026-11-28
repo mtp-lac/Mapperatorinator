@@ -11,3 +11,18 @@ test_inference_mai_mod.py
 *.lck
 .env
 .vscode
+
+# Local tools, downloaded models, and generated training data
+/.mimosa/
+/.zcode/
+/LoRA/
+/datasets/*/
+/New folder/
+/Mapperator.ConsoleApp.exe
+/LasseData.txt
+/torii-torch-device.txt
+/online_cache.jsonl
+*.log
+
+# Local API credentials
+/config.json

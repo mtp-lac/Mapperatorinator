@@ -1,8 +1,15 @@
 name: mapperatorinator
+
 services:
     mapperatorinator:
-        stdin_open: true
-        tty: true
+        image: olibomby/mapperatorinator:1.0.2
+        pull_policy: missing
+        container_name: mapperatorinator_train
+        stdin_open: true          # keeps stdin open so interactive terminal works in Docker Desktop
+        tty: true                 # allocates TTY so bash stays running
+        command: /bin/bash
+        working_dir: /workspace/Mapperatorinator
+
         deploy:
             resources:
                 reservations:
@@ -11,16 +18,26 @@ services:
                           count: all
                           capabilities:
                               - gpu
+
         volumes:
-        - .:/workspace/Mapperatorinator
-        - ../datasets:/workspace/datasets
-        network_mode: host
-        container_name: mapperatorinator_space
+            - .:/workspace/Mapperatorinator
+            - ${DATASETS_DIR:-./datasets}:/workspace/datasets
+            - mapperatorinator_hf_cache:/root/.cache/huggingface
+            - mapperatorinator_pip_cache:/root/.cache/pip
+
         shm_size: 16gb
-        build: .
-        # image: my_fixed_image
-        command: /bin/bash
+        network_mode: host
+
         environment:
-          - PROJECT_PATH=/workspace/Mapperatorinator
-          - WANDB_API_KEY=${WANDB_API_KEY}
-          - WANDB_ENTITY=${WANDB_ENTITY}
+            - PROJECT_PATH=/workspace/Mapperatorinator
+            - WANDB_API_KEY=${WANDB_API_KEY:-}
+            - WANDB_ENTITY=${WANDB_ENTITY:-}
+            - WANDB_MODE=${WANDB_MODE:-offline}
+            - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+            - TOKENIZERS_PARALLELISM=false
+
+        init: true
+
+volumes:
+    mapperatorinator_hf_cache:
+    mapperatorinator_pip_cache:

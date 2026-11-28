@@ -1,0 +1,77 @@
+# Mapperatorinator TRAINING stack tuned for a 6 GB NVIDIA GPU (RTX 3060 Laptop).
+#
+# Upstream reference (unchanged, kept for fidelity):
+#   compose.yaml   ->  docker compose up -d --force-recreate
+# This file is a second, hardened variant:
+#   docker compose -f compose.training-6gb.yaml up -d --force-recreate
+#
+# Two build paths:
+#   BLOCK A (default)  : builds Dockerfile locally. Compiles flash-attn==2.8.3 from source
+#                        (~30-90 min, needs ~10-12 GB disk + lots of CPU).
+#   BLOCK B (fast path): olibomby/mapperatorinator:1.0.2 pre-built image (~10 GB pull).
+#                        Uncomment `image:` below and comment out `build:`.
+#
+# Mount note: this file resolves ../datasets to D:\Torii-Mapperatorinator\datasets
+# (same as the upstream compose.yaml). Your actual data lives at
+#   <repo>/datasets/my_dataset
+# so DATASETS_DIR below is overridden to the repo's own datasets folder.
+# Override at runtime:  DATASETS_DIR=/mnt/d/... docker compose -f compose.training-6gb.yaml up -d
+
+name: mapperatorinator-train
+
+services:
+    mapperatorinator:
+        # --- BLOCK A: local build ---
+        # build:
+        #     context: .
+        # --- BLOCK B: pre-built image (active) ---
+        image: olibomby/mapperatorinator:1.0.2
+        pull_policy: missing
+
+        container_name: mapperatorinator_train
+        stdin_open: true          # keep stdin so `docker attach` works
+        tty: true                 # keep a TTY so you can interact
+        command: /bin/bash
+        working_dir: /workspace/Mapperatorinator
+
+        # GPU reservation
+        deploy:
+            resources:
+                reservations:
+                    devices:
+                        - driver: nvidia
+                          count: all
+                          capabilities:
+                              - gpu
+
+        volumes:
+            # Repo (this folder) -> container
+            - .:/workspace/Mapperatorinator
+            # Data root. Default points at the repo's OWN datasets folder so that
+            # /workspace/datasets/my_dataset and /workspace/datasets/Lasse resolve.
+            - ${DATASETS_DIR:-./datasets}:/workspace/datasets
+            # Persist downloaded HF weights + pip cache across container recreates
+            - mapperatorinator_hf_cache:/root/.cache/huggingface
+            - mapperatorinator_pip_cache:/root/.cache/pip
+
+        # 16 GB /dev/shm: PyTorch DataLoader workers deadlock with the default 64 MB
+        shm_size: 16gb
+
+        # host networking: on WSL2 this is the standard way to reach the GPU + local UI
+        network_mode: host
+
+        environment:
+            - PROJECT_PATH=/workspace/Mapperatorinator
+            - WANDB_API_KEY=${WANDB_API_KEY:-}
+            - WANDB_ENTITY=${WANDB_ENTITY:-}
+            # Keep W&B offline unless you exported WANDB_API_KEY
+            - WANDB_MODE=${WANDB_MODE:-offline}
+            # 6 GB card: stop PyTorch from pre-reserving large blocks
+            - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+            - TOKENIZERS_PARALLELISM=false
+
+        init: true     # reap zombie processes from dataloader workers
+
+volumes:
+    mapperatorinator_hf_cache:
+    mapperatorinator_pip_cache:

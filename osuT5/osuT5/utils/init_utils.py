@@ -23,14 +23,17 @@ def opti_flags(args: TrainConfig) -> None:
 
 
 def update_args_with_env_info(args: TrainConfig) -> None:
-    slurm_id = os.getenv("SLURM_JOB_ID")
-
-    if slurm_id is not None:
+    slurm_id = os.getenv("SLURM_JOB_ID") or "none"
+    try:
         args.slurm_id = slurm_id
-    else:
-        args.slurm_id = "none"
-
-    args.working_dir = os.getcwd()
+        args.working_dir = os.getcwd()
+    except Exception:
+        try:
+            with open_dict(args):
+                args.slurm_id = slurm_id
+                args.working_dir = os.getcwd()
+        except Exception:
+            pass
 
 
 def setup_args(args: TrainConfig) -> None:

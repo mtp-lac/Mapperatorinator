@@ -229,12 +229,21 @@ class BeatmapDatasetIterable(SequenceDatasetMixin):
         return self._get_next_tracks()
 
     def _get_difficulty(self, beatmap_metadata: Series, speed: float = 1.0) -> float:
-        # StarRating is an array that gives the difficulty for the speeds:
-        # 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0
+        # StarRating is an array that gives the difficulty for speeds.
         # Linearly interpolate between the two closest speeds
         star_ratings = beatmap_metadata["StarRating"]
-        speed_ratios = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
-        return np.interp(speed, speed_ratios, star_ratings)  # type: ignore
+        if isinstance(star_ratings, (int, float)):
+            return float(star_ratings)
+        n = len(star_ratings)
+        if n == 5:
+            speed_ratios = [0.5, 0.75, 1.0, 1.25, 1.5]
+        elif n == 7:
+            speed_ratios = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+        elif n == 1:
+            return float(star_ratings[0])
+        else:
+            speed_ratios = np.linspace(0.5, 2.0, n)
+        return float(np.interp(speed, speed_ratios, star_ratings))
 
     def _get_next_tracks(self) -> Generator[dict, None, None]:
         for beatmapset_id in self.metadata.index.get_level_values(0).unique():
@@ -296,7 +305,8 @@ class BeatmapDatasetIterable(SequenceDatasetMixin):
             data["beatmap_id"] = beatmap.beatmap_id
             data["beatmap_idx"] = beatmap_metadata["BeatmapIdx"]
             data["difficulty"] = self._get_difficulty(beatmap_metadata, speed)
-            data["year"] = beatmap_metadata["SubmittedDate"].year
+            sub_date = beatmap_metadata["SubmittedDate"]
+            data["year"] = sub_date.year if hasattr(sub_date, "year") else int(str(sub_date)[:4])
             data["hitsounded"] = get_hitsounded_status(beatmap)
             data["song_length"] = get_song_length(audio_samples, self.args.sample_rate)
             if gamemode in [0, 2]:

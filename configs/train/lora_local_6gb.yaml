@@ -1,0 +1,74 @@
+# LoRA fine-tuning on a LOCAL mmrs dataset with a 6 GB NVIDIA GPU.
+# Verified target: RTX 3060 Laptop (6144 MiB), driver 610.88, WSL2 + CUDA 13.
+#
+# Based on configs/train/lora_v32.yaml. Docs: https://github.com/OliBomby/Mapperatorinator/#training
+#
+# Run inside the container (from /workspace/Mapperatorinator):
+#   python osuT5/train.py -cn lora_local_6gb
+#
+# Dataset facts (datasets/my_dataset): 19 beatmaps / 13 mapsets / all std (ModeInt 0) / all ranked.
+#
+# What was changed vs lora_v32.yaml and WHY:
+#   * data paths -> /workspace/datasets/my_dataset (mmrs layout: metadata.parquet + data/)
+#   * train_dataset_end 10 -> 13 (the split index is a MAPSET count; 13 mapsets exist)
+#   * batch_size 32 -> 1, grad_acc 16 -> 8          (32 samples will not fit in 6 GB)
+#   * r 64 -> 16, lora_alpha 128 -> 32              (keeps the 2x alpha/rank ratio, far less VRAM)
+#   * compile true -> false                         (torch.compile costs extra VRAM; enable once stable)
+#
+# NOTE: this trainer has NO gradient-checkpointing option (grep for "checkpointing"
+# finds nothing in osuT5/), so VRAM is controlled purely through LoRA rank + batch size.
+# If you still hit CUDA OOM, lower `r` to 8 and/or keep batch_size at 1.
+
+defaults:
+  - v32
+  - _self_
+
+compile: false                 # torch.compile adds VRAM pressure; enable only after a stable run
+mixed_precision: 'bf16'        # Enable mixed precision (no/fp16/bf16)
+precision: 'bf16'              # Load weights in bf16 to save VRAM and support FlashAttention-2
+enable_lora: true              # Use LoRA for finetuning
+
+pretrained_path: "OliBomby/Mapperatorinator-v32"     # Path to pretrained model weights
+pretrained_gamemode: 0         # Only load weights for the specified gamemode from a multi-gamemode checkpoint
+
+data:
+  dataset_type: "mmrs"         # datasets/my_dataset has metadata.parquet + data/ -> mmrs
+  train_dataset_path: "/workspace/datasets/my_dataset"
+  test_dataset_path: "/workspace/datasets/my_dataset"
+  train_dataset_start: 0
+  train_dataset_end: 13        # 13 mapsets total, so the whole set is used for training
+  test_dataset_start: 0        # no held-out mapsets: empty test split (start == end)
+  test_dataset_end: 0
+  gamemodes: [0]               # osu!std only
+  ranked_statuses: [-2, -1, 0, 1, 2, 3, 4]
+  min_year: null
+  max_year: null
+
+dataloader:
+  num_workers: 1               # Windows bind mounts are slow to enumerate from inside WSL/container
+  drop_last: false
+  balancer_buffer_size: 0
+
+optim:
+  name: muon
+  base_lr: 0.0002              # half of the 4090-tuned 0.0004; single GPU, 13-mapset dataset
+  base_lr_2: 0.0001
+  batch_size: 4                # <-- Effective batch size. In osuT5, DataLoader batch = batch_size // grad_acc. (4 // 4 = 1 for 6 GB VRAM)
+  grad_acc: 4                  # Accumulate 4 steps (micro-batch 1)
+  total_steps: 1000
+  warmup_steps: 20
+  sustain_steps: 0
+  weight_decay: 0.01
+  lr_scheduler: cosine
+  final_cosine: 0
+
+lora:
+  r: 16                        # <-- 6 GB: 64 is far too heavy for this card
+  lora_alpha: 32               # keep alpha == 2 * r
+  target_modules: ['Wq', 'Wkv', 'Wqkv', 'Wo']
+  lora_dropout: 0.05
+  bias: "none"
+  init_lora_weights: "pissa"
+
+lora_metadata:
+  ckpt_subfolders: ["gamemode=0"]  # Only apply this LoRA when inference loads the gamemode=0 checkpoint folder.

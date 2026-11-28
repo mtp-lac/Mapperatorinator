@@ -251,6 +251,8 @@ class TrainConfig:
     profile: ProfileConfig = field(default_factory=ProfileConfig)
     hydra: Any = MISSING
     mode: str = "train"
+    slurm_id: str = "none"
+    working_dir: str = ""
 
 
 OmegaConf.register_new_resolver("context_type", lambda x: ContextType(x.lower()))

@@ -377,7 +377,7 @@ def load_model_loaders(
         elif not _is_local_custom_checkpoint(ckpt_path):
             model = Mapperatorinator.from_pretrained(
                 ckpt_path.as_posix() if isinstance(ckpt_path, Path) else ckpt_path,
-                dtype=dtype,
+                torch_dtype=dtype,
                 attn_implementation=attn_implementation,
                 device_map=device,
                 subfolder=ckpt_subfolder,
