@@ -107,6 +107,8 @@ Selecting **Overwrite reference file** requires merge mode and prompts for confi
 
 The desktop window can open without loading PyTorch; generation still requires the full inference environment, audio dependencies, and model access described above.
 
+The desktop app also includes a **Training** workspace for LoRA fine-tuning — dataset building from local osu! sources, Hydra configuration editing, Docker/local runtimes, and live run monitoring. See [TRAINING_GUI.md](TRAINING_GUI.md).
+
 ## Web GUI
 
 
