@@ -22,6 +22,7 @@ from ..tokenizer import Tokenizer, EventType, ContextType
 from ..model import Mapperatorinator
 from .log_utils import Averager
 from .model_utils import save_lora_checkpoint_metadata
+from .train_events import TrainingEventEmitter, is_stop_requested
 from ..config import TrainConfig
 
 logger = get_logger(__name__)
@@ -85,15 +86,20 @@ def add_prefix(prefix: str, stats: dict[str, float]):
     return {f"{prefix}/{k}": v for k, v in stats.items()}
 
 
-def maybe_save_checkpoint(model, accelerator: Accelerator, args: TrainConfig, shared: Namespace):
-    if (
+def maybe_save_checkpoint(
+        model,
+        accelerator: Accelerator,
+        args: TrainConfig,
+        shared: Namespace,
+        events: TrainingEventEmitter | None = None,
+        force: bool = False,
+        save_reason: str = "scheduled",
+):
+    if force or (
             shared.current_train_step > args.optim.total_steps
             or shared.current_train_step % args.checkpoint.every_steps == 0
     ):
         accelerator.wait_for_everyone()
-
-        if not accelerator.is_main_process:
-            return
 
         if shared.current_loss < shared.best_loss:
             shared.best_loss = shared.current_loss
@@ -101,16 +107,34 @@ def maybe_save_checkpoint(model, accelerator: Accelerator, args: TrainConfig, sh
         else:
             is_best = False
 
-        maybe_cleanup_wandb_cache(args)
+        if accelerator.is_main_process:
+            maybe_cleanup_wandb_cache(args)
+        accelerator.wait_for_everyone()
 
         # Saving T5 has an issue that safe serialization removes shared tensors and then the model can't be loaded.
-        output_dir = Path(accelerator.save_state(output_dir=None, safe_serialization=False))
+        saved_dir = accelerator.save_state(output_dir=None, safe_serialization=False)
 
+        if not accelerator.is_main_process:
+            return None
+
+        output_dir = Path(saved_dir)
+
+        lora_output_dir = None
         if args.enable_lora:
             unwrapped_model = accelerator.unwrap_model(model)
             lora_output_dir = output_dir / "lora"
             unwrapped_model.save_pretrained(lora_output_dir)
             save_lora_checkpoint_metadata(lora_output_dir, args)
+
+        if events is not None:
+            events.emit(
+                "checkpoint",
+                step=shared.current_train_step,
+                total_steps=args.optim.total_steps,
+                checkpoint_path=output_dir,
+                lora_path=lora_output_dir,
+                reason=save_reason,
+            )
 
         wandb_tracker = accelerator.get_tracker("wandb")
         if wandb_tracker is not None:
@@ -143,6 +167,10 @@ def maybe_save_checkpoint(model, accelerator: Accelerator, args: TrainConfig, sh
             wandb.log_artifact(art, aliases=["best"] if is_best else None)
             logger.info(f"Logged checkpoint to wandb: {art.name}")
 
+        return output_dir
+
+    return None
+
 
 def maybe_eval(
         model: Mapperatorinator,
@@ -151,6 +179,7 @@ def maybe_eval(
         tokenizer: Tokenizer,
         args: TrainConfig,
         shared: Namespace,
+        events: TrainingEventEmitter | None = None,
 ):
     if (
             (shared.current_train_step > args.optim.total_steps
@@ -160,7 +189,7 @@ def maybe_eval(
         model.eval()
 
         with torch.no_grad():
-            eval_model(model, accelerator, dataloader, tokenizer, args, shared)
+            eval_model(model, accelerator, dataloader, tokenizer, args, shared, events=events)
 
         shared.last_log = time.time()
         model.train()
@@ -173,6 +202,7 @@ def maybe_logging(
         averager: Averager,
         args: TrainConfig,
         shared: Namespace,
+        events: TrainingEventEmitter | None = None,
 ):
     def extra_stats(args, shared, model, optimizer):
         stats = {}
@@ -200,6 +230,15 @@ def maybe_logging(
         accelerator.log(averaged_stats, step=shared.current_train_step)
         averaged_stats["step"] = shared.current_train_step
         logger.info(averaged_stats)
+
+        if events is not None:
+            events.emit(
+                "train_step",
+                step=shared.current_train_step,
+                total_steps=args.optim.total_steps,
+                epoch=shared.current_epoch,
+                metrics=averaged_stats,
+            )
 
         shared.last_log = time.time()
 
@@ -240,6 +279,7 @@ def eval_model(
         tokenizer: Tokenizer,
         args: TrainConfig,
         shared: Namespace,
+        events: TrainingEventEmitter | None = None,
 ):
     shared.last_log = time.time()
     averager = Averager()
@@ -312,6 +352,15 @@ def eval_model(
     averaged_stats = add_prefix("test", averaged_stats)
     accelerator.log(averaged_stats, step=shared.current_train_step)
     logger.info(averaged_stats)
+
+    if events is not None:
+        events.emit(
+            "eval",
+            step=shared.current_train_step,
+            total_steps=args.optim.total_steps,
+            epoch=shared.current_epoch,
+            metrics=averaged_stats,
+        )
 
     if "test/loss" in averaged_stats:
         shared.current_loss = averaged_stats["test/loss"]
@@ -391,13 +440,24 @@ def train(
     model.train()
     train_averager = Averager()
 
-    while shared.current_train_step <= args.optim.total_steps:
+    events = TrainingEventEmitter(accelerator.is_main_process)
+    events.emit(
+        "train_start",
+        step=shared.current_train_step,
+        total_steps=args.optim.total_steps,
+        epoch=shared.current_epoch,
+    )
+
+    stop_requested = False
+    while not stop_requested and shared.current_train_step <= args.optim.total_steps:
         # In case there is a remainder from previous epoch, we need to reset the optimizer
         optimizer.zero_grad(set_to_none=True)
 
         accelerator.print(f"Epoch {shared.current_epoch}")
+        epoch_batches = 0
 
         for batch_id, batch in enumerate(train_dataloader, start=1):
+            epoch_batches += 1
             with accelerator.accumulate(model):
                 if shared.current_train_step > args.optim.total_steps:
                     break
@@ -419,19 +479,82 @@ def train(
                     profiler.step()
 
                 if accelerator.sync_gradients:
-                    maybe_logging(model, accelerator, optimizer, train_averager, args, shared)
-                    maybe_eval(model, accelerator, test_dataloader, tokenizer, args, shared)
-                    maybe_save_checkpoint(model, accelerator, args, shared)
+                    maybe_logging(model, accelerator, optimizer, train_averager, args, shared, events=events)
+                    maybe_eval(model, accelerator, test_dataloader, tokenizer, args, shared, events=events)
+                    maybe_save_checkpoint(model, accelerator, args, shared, events=events)
 
                     shared.current_train_step += 1
 
+                    # Reduce the live request so every distributed rank takes
+                    # the same branch even if they observe the shared file a
+                    # moment apart.
+                    stop_flag = accelerator.reduce(
+                        torch.tensor(int(is_stop_requested()), dtype=torch.int32, device=accelerator.device),
+                        reduction="sum",
+                    )
+                    if stop_flag.item() > 0:
+                        stop_requested = True
+                        events.emit(
+                            "stop_requested",
+                            step=shared.current_train_step,
+                            total_steps=args.optim.total_steps,
+                            epoch=shared.current_epoch,
+                        )
+                        break
+
+            if stop_requested:
+                break
+
+        if stop_requested:
+            break
+
+        empty_ranks = accelerator.reduce(
+            torch.tensor(int(epoch_batches == 0), dtype=torch.int32, device=accelerator.device),
+            reduction="sum",
+        )
+        if empty_ranks.item() > 0:
+            raise RuntimeError(
+                "Training dataloader produced no batches on at least one process. "
+                "Check the MMRS train split, filters, and drop_last/batch_size settings."
+            )
+
         shared.current_epoch += 1
 
+    if stop_requested:
+        # Cooperative cancellation saves the current Accelerate state plus the
+        # LoRA export. Forced termination cannot reach this path and therefore
+        # does not claim a clean cancellation or checkpoint.
+        checkpoint_dir = maybe_save_checkpoint(
+            model, accelerator, args, shared, events=events, force=True, save_reason="stop")
+        lora_dir = checkpoint_dir / "lora" if args.enable_lora and checkpoint_dir is not None else None
+        terminal_status = (
+            "completed" if shared.current_train_step > args.optim.total_steps else "cancelled")
+        accelerator.end_training()
+        events.emit_terminal(
+            terminal_status,
+            step=shared.current_train_step,
+            total_steps=args.optim.total_steps,
+            epoch=shared.current_epoch,
+            checkpoint_path=checkpoint_dir,
+            lora_path=lora_dir,
+        )
+        return terminal_status
+
+    checkpoint_dir = None
     if not (args.profile.do_profile and args.profile.early_stop):
-        maybe_eval(model, accelerator, test_dataloader, tokenizer, args, shared)
-        maybe_save_checkpoint(model, accelerator, args, shared)
+        maybe_eval(model, accelerator, test_dataloader, tokenizer, args, shared, events=events)
+        checkpoint_dir = maybe_save_checkpoint(model, accelerator, args, shared, events=events, save_reason="final")
 
     accelerator.end_training()
+    events.emit_terminal(
+        "completed",
+        step=shared.current_train_step,
+        total_steps=args.optim.total_steps,
+        epoch=shared.current_epoch,
+        checkpoint_path=checkpoint_dir,
+        lora_path=checkpoint_dir / "lora" if args.enable_lora and checkpoint_dir is not None else None,
+    )
+    return "completed"
 
 
 def train_profiling(
@@ -444,7 +567,7 @@ def train_profiling(
         tokenizer: Tokenizer,
         args: TrainConfig,
         shared: Namespace,
-):
+) -> str:
     tensorboard_trace_handler = torch.profiler.tensorboard_trace_handler(
         "./profiler_logs", worker_name=f"worker_{accelerator.process_index}")
 
@@ -475,7 +598,7 @@ def train_profiling(
             profile_memory=True,
             with_stack=True,
     ) as p:
-        train(
+        return train(
             model,
             train_dataloader,
             test_dataloader,

@@ -21,6 +21,8 @@ from desktop.core import (
 from desktop.credits import CreditsDialog
 from desktop.descriptors import DescriptorPanel
 from desktop.jobs import InferenceJob
+from desktop.training_page import TrainingPage
+from desktop.training_core import validate_training_settings
 
 
 STYLE = """
@@ -37,6 +39,9 @@ QListWidget#navigation { background: transparent; border: none; outline: none; }
 QListWidget#navigation::item { padding: 13px 10px; margin: 3px 0; border-radius: 6px; }
 QListWidget#navigation::item:selected { background: #353043; color: #ffc1df; }
 QScrollArea, QStackedWidget { background: #15171d; border: none; }
+QTabWidget::pane { border: 1px solid #303540; }
+QTabBar::tab { background: #1b1e26; padding: 9px 14px; border-bottom: 2px solid transparent; }
+QTabBar::tab:selected { color: #ffc1df; border-bottom-color: #d68bb3; }
 QScrollArea > QWidget > QWidget { background: #15171d; }
 QLineEdit, QComboBox, QPlainTextEdit {
     background: #20242d; border: 1px solid #3b4251; border-radius: 5px;
@@ -131,6 +136,7 @@ class MainWindow(QMainWindow):
         self._closing = False
         self._elapsed_seconds = 0
         self._last_output_dir = None
+        self._pending_training_settings = None
         self.job = InferenceJob(self)
         self.job.output.connect(self._append_log)
         self.job.stage.connect(self._set_stage)
@@ -142,6 +148,9 @@ class MainWindow(QMainWindow):
         self.clock.timeout.connect(self._tick)
         self._build_menu()
         self._build_ui()
+        self._close_poll = QTimer(self)
+        self._close_poll.setSingleShot(True)
+        self._close_poll.timeout.connect(self.close)
         initial = dict(DEFAULTS)
         needs_save = False
         if restore:
@@ -173,6 +182,12 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("Saved settings could not be loaded. Using defaults.", 8000)
             if isinstance(cached_compute, dict):
                 self._apply_compute_cache_label(cached_compute)
+            try:
+                stored_training = self.preferences.value("trainingSettings", "")
+                if stored_training:
+                    self.training_page.apply_settings(json.loads(stored_training))
+            except (ValueError, TypeError, KeyError, OSError):
+                self.statusBar().showMessage("Saved training settings could not be loaded. Using defaults.", 8000)
             geometry = self.preferences.value("geometry")
             if geometry:
                 self.restoreGeometry(geometry)
@@ -184,6 +199,8 @@ class MainWindow(QMainWindow):
         self.fields["beatmap_path"].edit.textChanged.connect(self._update_capabilities)
         self.fields["add_to_beatmap"].toggled.connect(self._update_capabilities)
         self._update_capabilities()
+        if restore and self.training_page.recover():
+            self.navigation.setCurrentRow(self.pages.indexOf(self.training_page))
         self.setAcceptDrops(True)
 
     def _build_menu(self):
@@ -223,8 +240,10 @@ class MainWindow(QMainWindow):
         titles = QVBoxLayout()
         title = QLabel("Create your next beatmap")
         title.setObjectName("title")
+        self.workspace_title = title
         subtitle = QLabel("Audio to osu!  ·  Mapperatorinator Desktop")
         subtitle.setObjectName("subtitle")
+        self.workspace_subtitle = subtitle
         titles.addWidget(title)
         titles.addWidget(subtitle)
         top_layout.addLayout(titles, 1)
@@ -247,12 +266,14 @@ class MainWindow(QMainWindow):
         self.navigation = QListWidget()
         self.navigation.setObjectName("navigation")
         self.navigation.setAccessibleName("Settings pages")
-        self.navigation.addItems(["Generation", "Metadata", "Style", "Advanced"])
+        self.navigation.addItems(["Generation", "Metadata", "Style", "Advanced", "Training"])
         side_layout.addWidget(self.navigation, 1)
+        self.generation_settings_buttons = []
         for label, callback in (("Import settings…", self.import_settings), ("Export settings…", self.export_settings), ("Reset to defaults", self.reset_settings)):
             button = QPushButton(label)
             button.clicked.connect(callback)
             side_layout.addWidget(button)
+            self.generation_settings_buttons.append(button)
         note = QLabel("Always disclose AI use\nin your beatmaps.")
         note.setObjectName("hint")
         note.setWordWrap(True)
@@ -264,6 +285,11 @@ class MainWindow(QMainWindow):
         self._metadata_page()
         self._style_page()
         self._advanced_page()
+        self.training_page = TrainingPage(self)
+        self.training_page.train_requested.connect(self.start_training)
+        self.training_page.import_requested.connect(self.training_page.start_import)
+        self.training_page.activity_changed.connect(self._training_activity_changed)
+        self.pages.addWidget(self.training_page)
         self.splitter.addWidget(self.pages)
         self.splitter.addWidget(self._console())
         self.splitter.setSizes([690, 390])
@@ -273,6 +299,7 @@ class MainWindow(QMainWindow):
         self.navigation.setCurrentRow(0)
         outer.addLayout(body, 1)
         footer = QWidget()
+        self.generation_footer = footer
         footer_layout = QVBoxLayout(footer)
         footer_layout.setContentsMargins(24, 12, 24, 12)
         self.error_label = QLabel()
@@ -298,7 +325,56 @@ class MainWindow(QMainWindow):
         footer_layout.addLayout(actions)
         outer.addWidget(footer)
         self.setCentralWidget(central)
+        self.navigation.currentRowChanged.connect(self._workspace_changed)
         self.statusBar().showMessage("Ready. Drop an audio file or a reference .osu file into the window.")
+
+    def _workspace_changed(self, index):
+        training = self.pages.widget(index) is self.training_page
+        self.generation_footer.setVisible(not training)
+        self.splitter.widget(1).setVisible(not training)
+        self.model_badge.setVisible(not training)
+        self.workspace_title.setText("Train your own LoRA" if training else "Create your next beatmap")
+        self.workspace_subtitle.setText("Dataset to adapter  ·  Mapperatorinator Desktop" if training else "Audio to osu!  ·  Mapperatorinator Desktop")
+        for button in self.generation_settings_buttons:
+            button.setVisible(not training)
+
+    def _training_activity_changed(self):
+        self.generate_button.setEnabled(not (self.job.running or self.training_page.running))
+        if self._closing:
+            self._close_poll.start(100)
+
+    def start_training(self, settings):
+        if self.job.running:
+            self.training_page.validation_label.setText("Wait for generation to finish before starting training.")
+            return
+        if self.training_page.running:
+            self.training_page.validation_label.setText("Wait for training or dataset import to finish before starting another job.")
+            return
+        try:
+            validate_training_settings(settings)
+        except (OSError, ValueError, TypeError):
+            # Let the Training page render the same validation error without
+            # unloading a resident inference worker for an invalid request.
+            self.training_page.start_training(settings)
+            return
+        if self.job.process is not None:
+            self._pending_training_settings = settings
+            self.training_page.validation_label.setText("Unloading the inference model before training…")
+            self.job.unload_model()
+            if self.job.process is None:
+                self._launch_pending_training()
+            return
+        self._launch_training(settings)
+
+    def _launch_training(self, settings):
+        self.training_page.start_training(settings)
+        self._save_preferences()
+
+    def _launch_pending_training(self):
+        settings = self._pending_training_settings
+        self._pending_training_settings = None
+        if settings is not None and not self._closing:
+            self._launch_training(settings)
 
     def _page(self, title, description):
         scroll = QScrollArea()
@@ -681,6 +757,9 @@ class MainWindow(QMainWindow):
     def start_generation(self):
         if self.job.running:
             return
+        if self.training_page.running:
+            self._show_error("Wait for training or dataset import to finish before starting generation.")
+            return
         values = self.settings()
         try:
             overrides = validate_settings(values)
@@ -720,8 +799,9 @@ class MainWindow(QMainWindow):
         self._save_preferences()
 
     def _set_busy(self, busy):
-        self.generate_button.setEnabled(not busy)
+        self.generate_button.setEnabled(not (busy or self.training_page.running))
         self.cancel_button.setEnabled(busy)
+        self.training_page.set_inference_busy(busy)
 
     def cancel_generation(self):
         self.cancel_button.setEnabled(False)
@@ -770,10 +850,13 @@ class MainWindow(QMainWindow):
 
     def _on_model_unloaded(self):
         if self._closing:
+            self._pending_training_settings = None
             return
-        message = "Model unloaded after 5 minutes of inactivity."
+        message = "Model unloaded; GPU memory is available for training."
         self._append_log(message)
         self.statusBar().showMessage(message, 10000)
+        if self._pending_training_settings is not None:
+            self._launch_pending_training()
 
     def open_output(self):
         if self._last_output_dir:
@@ -787,14 +870,19 @@ class MainWindow(QMainWindow):
 
     def _save_preferences(self):
         self.preferences.setValue("generationSettings", json.dumps(export_settings(self.settings()), ensure_ascii=False))
+        self.preferences.setValue("trainingSettings", json.dumps(self.training_page.settings(), ensure_ascii=False))
         self.preferences.setValue("geometry", self.saveGeometry())
         self.preferences.sync()
 
     def closeEvent(self, event):
-        if self.job.running:
+        if self.job.running or self.training_page.running:
             if not self._closing:
+                message = "A generation is running. Stop it and close the desktop app?"
+                if self.training_page.running:
+                    message = ("A training or dataset import job is active. Request a safe stop for local work and exit? "
+                               "Container training may keep running; recovery details are saved in the local run log.")
                 answer = QMessageBox.question(
-                    self, "Stop generation and exit?", "A generation is running. Stop it and close the desktop app?",
+                    self, "Stop active work and exit?", message,
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                     QMessageBox.StandardButton.No,
                 )
@@ -802,8 +890,10 @@ class MainWindow(QMainWindow):
                     event.ignore()
                     return
                 self._closing = True
-                self.cancel_generation()
-                self.setEnabled(False)
+                if self.job.running:
+                    self.cancel_generation()
+                self.training_page.shutdown()
+            self._close_poll.start(200)
             event.ignore()
             return
         self._save_preferences()
@@ -832,5 +922,6 @@ def run():
     app.setStyleSheet(STYLE)
     window = MainWindow()
     app.aboutToQuit.connect(window.job.shutdown)
+    app.aboutToQuit.connect(window.training_page.shutdown)
     window.show()
     return app.exec()

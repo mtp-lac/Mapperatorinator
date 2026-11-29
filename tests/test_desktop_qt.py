@@ -18,6 +18,7 @@ from desktop.app import MainWindow
 from desktop.core import export_settings, validate_settings
 from desktop.credits import CreditsDialog
 from desktop.jobs import InferenceJob
+from desktop.training_backends import Command
 
 
 APP = QApplication.instance() or QApplication([])
@@ -49,7 +50,10 @@ class WindowTests(unittest.TestCase):
         actual = self.window.settings()
         for key in ("title", "fast_decoder_loop", "precision"):
             self.assertEqual(actual[key], settings[key])
-        self.assertEqual(self.window.pages.count(), 4)
+        self.assertEqual(self.window.pages.count(), 5)
+        self.assertEqual(self.window.navigation.item(4).text(), "Training")
+        self.assertIs(self.window.pages.widget(4), self.window.training_page)
+        self.assertNotIn("config_yaml", actual)
 
     def test_model_and_mode_capabilities(self):
         self.window.fields["model"].setCurrentIndex(self.window.fields["model"].findData("v30"))

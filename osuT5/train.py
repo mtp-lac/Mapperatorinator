@@ -46,9 +46,12 @@ def get_next_checkpoint_iteration(checkpoint_root: str = "checkpoints") -> int:
     return max(checkpoint_indices) + 1
 
 
-@hydra.main(config_path="../configs/train", config_name="v29", version_base="1.1")
-def main(args: TrainConfig):
-    args: TrainConfig = OmegaConf.to_object(args)
+def run_training(args: TrainConfig) -> str | None:
+    # Direct callers (e.g. the desktop worker) may pass a composed OmegaConf
+    # config; CLI runs pass a plain TrainConfig through Hydra's main below.
+    if OmegaConf.is_config(args):
+        args = OmegaConf.to_object(args)
+
     checkpoint_iteration = get_next_checkpoint_iteration()
 
     ddp_kwargs = DistributedDataParallelKwargs(find_unused_parameters=True)
@@ -132,7 +135,7 @@ def main(args: TrainConfig):
 
     func = train_profiling if args.profile.do_profile else train
 
-    func(
+    return func(
         model,
         train_dataloader,
         test_dataloader,
@@ -143,6 +146,11 @@ def main(args: TrainConfig):
         args,
         shared,
     )
+
+
+@hydra.main(config_path="../configs/train", config_name="v29", version_base="1.1")
+def main(args: TrainConfig):
+    run_training(OmegaConf.to_object(args))
 
 
 if __name__ == "__main__":
