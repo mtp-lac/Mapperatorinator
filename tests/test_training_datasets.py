@@ -34,7 +34,8 @@ EXPECTED_COLUMNS = {
     "Checksum", "MaxCombo", "Accuracy", "Ar", "Bpm", "CountCircles",
     "CountSliders", "CountSpinners", "Cs", "Drain", "HitLength", "IsScoreable",
     "LastUpdated", "ModeInt", "PassCount", "PlayCount", "Ranked", "StarRating",
-    "OmdbTags", "AudioFile", "BeatmapSetFolder", "BeatmapFile",
+    "OmdbTags", "TopTagIds", "TopTagCounts", "UserTagOverrides",
+    "AudioFile", "BeatmapSetFolder", "BeatmapFile",
 }
 
 THREE_CIRCLES = "256,192,1000,1,0\n256,192,1400,1,0\n256,192,1800,1,0"
@@ -614,14 +615,14 @@ from desktop import training_datasets as td
 original = td._write_metadata
 ready = Path({str(ready)!r})
 release = Path({str(release)!r})
-def write_metadata(path, existing, rows):
+def write_metadata(path, existing, rows, *args, **kwargs):
     ready.touch()
     deadline = time.monotonic() + 15
     while not release.exists() and time.monotonic() < deadline:
         time.sleep(.01)
     if not release.exists():
         raise TimeoutError('metadata gate timed out')
-    return original(path, existing, rows)
+    return original(path, existing, rows, *args, **kwargs)
 td._write_metadata = write_metadata
 summary = td.import_dataset({str(first)!r}, {str(self.output)!r})
 print(summary.maps_added, flush=True)
@@ -652,6 +653,59 @@ print(summary.maps_added, flush=True)
         metadata = self.read_metadata()
         self.assertEqual(set(metadata["Id"]), {601, 611})
         self.assertEqual(set(metadata["BeatmapSetId"]), {60, 61})
+
+    def test_existing_audio_hash_scan_can_be_cancelled_between_chunks(self):
+        first = self.write_mapset(self.sources / "First", set_id=62, first_map_id=621,
+                                  audio_bytes=b"x" * 100)
+        second = self.write_mapset(self.sources / "Second", set_id=63, first_map_id=631)
+        td.import_dataset(first, self.output)
+        before = self.snapshot(self.output)
+        hashing_existing = []
+        checks = []
+        original = td._content_hash
+
+        def hash_audio(path, cancel=None):
+            if path.is_relative_to(self.output / "data"):
+                hashing_existing.append(path)
+                self.assertIs(cancel, should_cancel)
+            return original(path, cancel)
+
+        def should_cancel():
+            if hashing_existing:
+                checks.append(True)
+            return len(checks) >= 3
+
+        with patch.object(td, "_content_hash", side_effect=hash_audio), \
+                patch.object(td, "_IO_CHUNK", 4), self.assertRaises(td.ImportCancelled):
+            td.import_dataset(second, self.output, cancel=should_cancel)
+        self.assertEqual(len(checks), 3)
+        self.assertEqual(len(hashing_existing), 1)
+        self.assertEqual(self.snapshot(self.output), before)
+
+    def test_import_staging_uses_destination_volume_and_is_cleaned_up(self):
+        folder = self.write_mapset(self.sources / "Staged", set_id=64, first_map_id=641)
+        archive = self.root / "Staged.osz"
+        zip_folder(folder, archive)
+        original = td._collect_mapsets
+        for existing_output in (False, True):
+            with self.subTest(existing_output=existing_output):
+                output = self.root / f"destination-{existing_output}"
+                if existing_output:
+                    output.mkdir()
+                staging_paths = []
+
+                def collect(paths, staging, *args):
+                    staging_paths.append(staging.parent)
+                    expected_parent = output if existing_output else output.parent
+                    self.assertEqual(staging.parent.parent, expected_parent)
+                    self.assertEqual(staging.parent.stat().st_dev, expected_parent.stat().st_dev)
+                    return original(paths, staging, *args)
+
+                with patch.object(td, "_collect_mapsets", side_effect=collect):
+                    summary = td.import_dataset(archive, output)
+                self.assertEqual(summary.maps_added, 1)
+                self.assertTrue(staging_paths)
+                self.assertTrue(all(not staging.exists() for staging in staging_paths))
 
     def test_cancelled_import_releases_the_output_lock(self):
         self.write_mapset(self.sources / "First", set_id=41, first_map_id=411)
@@ -853,6 +907,147 @@ class ArchiveRegressionTests(ImportFixtureCase):
                 self.assertEqual(preview.beatmaps, 0)
                 self.assertIn("archive rejected", preview.skipped[0].reason)
 
+    def test_archive_stages_only_maps_and_referenced_audio(self):
+        text = OSU_TEMPLATE.format(audio='"Media\\\\Track.MP3"', mode=0, version="Insane",
+                                   map_id=651, set_id=65, objects=THREE_CIRCLES)
+        entries = {
+            "Map.osu": text.encode("utf-8"),
+            "media/track.mp3": b"referenced recording",
+            "unused.mp3": b"x" * 10_000,
+            "video.avi": b"x" * 10_000,
+            'storyboard/invalid?image.png': b"x" * 10_000,
+            'storyboard/aux.png': b"unused image",
+        }
+        archive = self.root / "Selective.osz"
+        build_osz(archive, entries)
+        useful = {"Map.osu", "media/track.mp3"}
+        budget = sum(len(entries[name]) for name in useful)
+        opened = []
+        original = zipfile.ZipFile.open
+
+        def open_entry(archive_file, member, *args, **kwargs):
+            opened.append(member.filename if isinstance(member, zipfile.ZipInfo) else member)
+            return original(archive_file, member, *args, **kwargs)
+
+        with patch.object(zipfile.ZipFile, "open", open_entry):
+            summary = td.import_dataset(
+                archive, self.output,
+                archive_limits=td.ArchiveLimits(max_uncompressed_bytes=budget))
+        self.assertEqual(summary.maps_added, 1)
+        self.assertEqual(summary.skipped, ())
+        self.assertEqual(set(opened), useful)
+        files = {p.relative_to(self.output / "data" / "Selective").as_posix()
+                 for p in (self.output / "data" / "Selective").rglob("*") if p.is_file()}
+        self.assertEqual(files, useful)
+        row = self.read_metadata().iloc[0]
+        self.assertEqual(row["AudioFile"], "media/track.mp3")
+
+    def test_archive_preserves_single_audio_fallback(self):
+        text = OSU_TEMPLATE.format(audio="missing.mp3", mode=0, version="Insane",
+                                   map_id=661, set_id=66, objects=THREE_CIRCLES)
+        archive = self.root / "Fallback.osz"
+        build_osz(archive, {"Map.osu": text, "Actual.MP3": b"fallback recording"})
+        self.assertEqual(td.import_dataset(archive, self.output).maps_added, 1)
+        self.assertEqual(self.read_metadata().iloc[0]["AudioFile"], "Actual.MP3")
+
+    def test_omitting_unused_tracks_does_not_enable_ambiguous_audio_fallback(self):
+        valid = OSU_TEMPLATE.format(audio="used.mp3", mode=0, version="Valid",
+                                    map_id=681, set_id=68, objects=THREE_CIRCLES)
+        missing = OSU_TEMPLATE.format(audio="missing.mp3", mode=0, version="Missing",
+                                      map_id=682, set_id=68, objects=THREE_CIRCLES)
+        archive = self.root / "Ambiguous.osz"
+        build_osz(archive, {"Valid.osu": valid, "Missing.osu": missing,
+                            "used.mp3": b"used", "unused.mp3": b"unused"})
+        summary = td.import_dataset(archive, self.output)
+        self.assertEqual(summary.maps_added, 1)
+        self.assertEqual(list(self.read_metadata()["Id"]), [681])
+        self.assertEqual(len(summary.skipped), 1)
+        self.assertEqual(summary.skipped[0].reason, "audio file not found in the mapset folder")
+        self.assertFalse((self.output / "data" / "Ambiguous" / "unused.mp3").exists())
+        preview = td.preview_import(archive)
+        self.assertEqual((preview.mapsets, preview.beatmaps), (1, 1))
+
+    def test_overflowing_object_timestamps_skip_only_the_malformed_map(self):
+        valid = OSU_TEMPLATE.format(audio="valid.mp3", mode=0, version="Valid",
+                                    map_id=683, set_id=68, objects=THREE_CIRCLES)
+        for index, objects in enumerate(("256,192,1e309,1,0",
+                                         "256,192,1000,8,0,1e309",
+                                         "256,192,1000,128,0,1e309:0:0:0:0:")):
+            with self.subTest(objects=objects):
+                malformed = OSU_TEMPLATE.format(
+                    audio="invalid.mp3", mode=0, version="Malformed",
+                    map_id=684, set_id=68, objects=objects)
+                archive = self.root / f"Overflow-{index}.osz"
+                output = self.root / f"dataset-{index}"
+                build_osz(archive, {"Valid.osu": valid, "Malformed.osu": malformed,
+                                    "valid.mp3": b"valid recording",
+                                    "invalid.mp3": b"unused recording"})
+                preview = td.preview_import(archive)
+                self.assertEqual((preview.mapsets, preview.beatmaps), (1, 1))
+                summary = td.import_dataset(archive, output)
+                self.assertEqual(summary.maps_added, 1)
+                self.assertEqual(list(pd.read_parquet(output / "metadata.parquet")["Id"]), [683])
+                for skipped in (preview.skipped, summary.skipped):
+                    self.assertEqual(len(skipped), 1)
+                    self.assertTrue(skipped[0].path.endswith("Malformed.osu"))
+                    self.assertIn("could not read beatmap", skipped[0].reason)
+                files = {path.name for path in (output / "data").rglob("*") if path.is_file()}
+                self.assertEqual(files, {"Valid.osu", "valid.mp3"})
+
+    def test_cancellation_during_archive_audio_stream_cleans_destination_staging(self):
+        first = self.write_mapset(self.sources / "First", set_id=69, first_map_id=691)
+        second = self.write_mapset(self.sources / "Second", set_id=70, first_map_id=701,
+                                   audio_bytes=b"y" * (td._IO_CHUNK * 3))
+        archive = self.root / "Second.osz"
+        zip_folder(second, archive)
+        td.import_dataset(first, self.output)
+        before = self.snapshot(self.output)
+        original = td._copy_bounded
+        reading_audio = []
+
+        def copy(source, output, budget, cancel=None):
+            if Path(output.name).suffix == ".mp3":
+                reading_audio.append(True)
+            return original(source, output, budget, cancel)
+
+        checks = []
+
+        def cancel():
+            if reading_audio:
+                checks.append(True)
+            return len(checks) >= 2
+
+        with patch.object(td, "_copy_bounded", side_effect=copy), self.assertRaises(td.ImportCancelled):
+            td.import_dataset(archive, self.output, cancel=cancel)
+        self.assertEqual(len(checks), 2)
+        self.assertEqual(self.snapshot(self.output), before)
+        self.assertFalse(list(self.output.glob(".mmrs-import-*")))
+
+    def test_selected_audio_symlinks_traversal_and_collisions_reject_archive(self):
+        text = OSU_TEMPLATE.format(audio="media/track.mp3", mode=0, version="Insane",
+                                   map_id=671, set_id=67, objects=THREE_CIRCLES)
+        cases = (
+            ({"Map.osu": text, "media/track.mp3": b"audio", "MEDIA/TRACK.MP3": b"other"}, None),
+            ({"Map.osu": text, "media": b"file", "media/track.mp3": b"audio"}, None),
+            ({"Map.osu": text, "media/../track.mp3": b"audio"}, None),
+            ({"Map.osu": text, "media/track.mp3": b"audio"}, "media/track.mp3"),
+        )
+        for index, (entries, symlink) in enumerate(cases):
+            with self.subTest(index=index):
+                archive = self.root / f"Unsafe-{index}.osz"
+                build_osz(archive, entries)
+                if symlink:
+                    with zipfile.ZipFile(archive, "w") as packed:
+                        for name, payload in entries.items():
+                            info = zipfile.ZipInfo(name)
+                            info.external_attr = ((stat.S_IFLNK | 0o777) if name == symlink
+                                                  else (stat.S_IFREG | 0o600)) << 16
+                            packed.writestr(info, payload)
+                summary = td.import_dataset(archive, self.output)
+                self.assertEqual(summary.maps_added, 0)
+                self.assertIn("archive rejected", summary.skipped[0].reason)
+                self.assertFalse(self.output.exists())
+
     def test_streaming_extraction_checks_cancellation_between_chunks(self):
         calls = []
 
@@ -885,6 +1080,24 @@ class PreparedMetadataTests(ImportFixtureCase):
         td.import_dataset(self.second, self.output)
         first = self.read_metadata().query("Id == 311").iloc[0]
         self.assertEqual(first["CustomLabel"], "keep my curated metadata")
+
+    def test_append_dataset2_defaults_top_tags_without_changing_curated_tags(self):
+        metadata = self.read_metadata()
+        metadata["TopTagIds"] = [[4, 8]]
+        metadata["TopTagCounts"] = [[9, 3]]
+        metadata = metadata.set_index(["BeatmapSetId", "Id"])
+        metadata.index.names = ["BeatmapSetId", "BeatmapId"]
+        metadata.to_parquet(self.output / "metadata.parquet")
+        summary = td.import_dataset(self.second, self.output)
+        self.assertEqual(summary.maps_added, 1)
+        metadata = self.read_metadata()
+        first = metadata.query("Id == 311").iloc[0]
+        second = metadata.query("Id == 321").iloc[0]
+        self.assertEqual(list(first["TopTagIds"]), [4, 8])
+        self.assertEqual(list(first["TopTagCounts"]), [9, 3])
+        self.assertEqual(list(second["TopTagIds"]), [])
+        self.assertEqual(list(second["TopTagCounts"]), [])
+        self.assertEqual(list(zip(second["TopTagIds"], second["TopTagCounts"])), [])
 
     def test_invalid_prepared_metadata_fails_before_copying(self):
         original = self.read_metadata()
@@ -923,12 +1136,31 @@ class LazerFallbackTests(ImportFixtureCase):
         self.assertFalse((self.output / "metadata.parquet").exists())
         self.assertEqual(self.snapshot(self.lazer), before)  # installation untouched
 
-    def test_source_cannot_supply_executable_realm_library_implicitly(self):
-        (self.lazer / "Realm.dll").write_bytes(b"untrusted source content")
-        with patch.dict(os.environ, {}, clear=True), patch.object(
-                td.shutil, "which", side_effect=lambda name: "pwsh" if name == "pwsh" else None):
-            with self.assertRaisesRegex(td.LazerInstallError, "unavailable"):
-                td._lazer_runtime(self.lazer)
+    def test_lazer_database_access_fails_cleanly_on_invalid_database(self):
+        from desktop import training_library
+
+        before = self.snapshot(self.lazer)
+        operations = (
+            (td.LazerInstallError, lambda: td.preview_import([self.lazer])),
+            (td.LazerInstallError,
+             lambda: td.import_dataset([self.lazer], self.output)),
+            (training_library.LibraryError,
+             lambda: training_library.scan_library(self.lazer, "lazer")),
+        )
+        for error_type, operation in operations:
+            with self.subTest(error_type=error_type.__name__):
+                with self.assertRaises(error_type):
+                    operation()
+        self.assertFalse((self.output / "metadata.parquet").exists())
+        self.assertEqual(self.snapshot(self.lazer), before)
+
+    def test_source_cannot_supply_executable_lazer_helper_implicitly(self):
+        from desktop import lazer_reader as lr
+
+        (self.lazer / "LazerReader.exe").write_bytes(b"untrusted source content")
+        with patch.dict(os.environ, {"MAPPERATORINATOR_LAZER_READER_EXE": str(self.root / "missing.exe")}, clear=False):
+            with self.assertRaises(lr.LazerReaderMissingError):
+                lr.resolve_lazer_reader_exe()
 
     def test_exported_osz_from_lazer_folder_imports(self):
         summary = td.import_dataset([self.exports], self.output)
@@ -937,74 +1169,55 @@ class LazerFallbackTests(ImportFixtureCase):
         self.assertEqual(df.iloc[0]["BeatmapSetId"], 888)
         self.assertEqual(df.iloc[0]["BeatmapSetFolder"], "888 Artist - Exported")
 
+    def test_non_finite_osu_and_api_measurements_are_rejected_or_omitted(self):
+        folder = self.sources / "889 NonFinite"
+        folder.mkdir(parents=True)
+        (folder / "audio.mp3").write_bytes(b"audio")
+        good = OSU_TEMPLATE.format(audio="audio.mp3", mode=0, version="Good",
+                                   map_id=8891, set_id=889, objects=THREE_CIRCLES)
+        bad_nan = good.replace("Version: Good", "Version: BadNaN").replace("CircleSize: 4", "CircleSize: nan")
+        bad_bpm = good.replace("Version: Good", "Version: BadBPM").replace("500,400,4,2,0,60,1,0,4", "500,1e-308,4,2,0,60,1,0,4")
+        (folder / "Good.osu").write_text(good, encoding="utf-8")
+        (folder / "BadNaN.osu").write_text(bad_nan, encoding="utf-8")
+        (folder / "BadBPM.osu").write_text(bad_bpm, encoding="utf-8")
+        api = {8891: {"beatmap": {"id": 8891, "cs": float("nan"), "difficulty_rating": float("inf"), "version": "GoodAPI"},
+                      "beatmapset": {"bpm": float("nan")}}}
+        summary = td.import_dataset(folder, self.output, api_metadata=api)
+        self.assertEqual(summary.maps_added, 1)
+        self.assertEqual(len(summary.skipped), 2)
+        df = self.read_metadata()
+        row = df.iloc[0]
+        self.assertEqual(row["Version"], "GoodAPI")
+        self.assertEqual(row["Cs"], 4.0)
+        self.assertTrue(pd.notna(row["DifficultyRating"]) and float(row["DifficultyRating"]) < 10.0)
 
-# Builds a genuine Realm database using the same installed SDK as native import.
-# The small schema reproduces the persisted file mapping inspected in osu!lazer;
-# it does not substitute JSON for client.realm.
-_LAZER_FIXTURE_WRITER = r'''
-param([string]$RealmAssembly, [string]$Database, [string]$Manifest)
-$ErrorActionPreference = 'Stop'
-[Reflection.Assembly]::LoadFrom($RealmAssembly) > $null
-function Primitive([string]$name, [Realms.RealmValueType]$type, [bool]$nullable = $false) {
-    [Realms.Schema.Property]::Primitive($name, $type, $false, [Realms.IndexType]::None, $nullable, $null)
-}
-function Table([string]$name, [object[]]$properties) {
-    $builder = [Realms.Schema.ObjectSchema+Builder]::new($name, [Realms.Schema.ObjectSchema+ObjectType]::RealmObject)
-    foreach ($property in $properties) { $builder.Add($property) > $null }
-    return ,$builder.Build()
-}
-$schema = [Realms.Schema.RealmSchema+Builder]::new()
-$schema.Add((Table 'File' @((Primitive 'Hash' String)))) > $null
-$schema.Add((Table 'RealmNamedFileUsage' @(
-    (Primitive 'Filename' String),
-    [Realms.Schema.Property]::Object('File', 'File', $null)
-))) > $null
-$schema.Add((Table 'BeatmapSet' @(
-    (Primitive 'ID' Guid), (Primitive 'OnlineID' Int $true), (Primitive 'DeletePending' Bool),
-    [Realms.Schema.Property]::ObjectList('Files', 'RealmNamedFileUsage', $null)
-))) > $null
-$config = [Realms.RealmConfiguration]::new($Database)
-$config.IsDynamic = $true
-$config.Schema = $schema.Build()
-$realm = [Realms.Realm]::GetInstance($config)
-try {
-    $transaction = $realm.BeginWrite()
-    try {
-        $records = Get-Content -LiteralPath $Manifest -Raw | ConvertFrom-Json
-        foreach ($record in $records) {
-            $set = $realm.DynamicApi.CreateObject('BeatmapSet')
-            $set.DynamicApi.Set('ID', [Realms.RealmValue]([Guid]::Parse($record.id)))
-            if ($null -eq $record.online_id) {
-                $set.DynamicApi.Set('OnlineID', [Realms.RealmValue]::Null)
-            } else {
-                $set.DynamicApi.Set('OnlineID', [Realms.RealmValue]([long]$record.online_id))
-            }
-            $set.DynamicApi.Set('DeletePending', [Realms.RealmValue]([bool]$record.delete_pending))
-            foreach ($entry in $record.files) {
-                $file = $realm.DynamicApi.CreateObject('File')
-                $file.DynamicApi.Set('Hash', [Realms.RealmValue]([string]$entry.hash))
-                $usage = $realm.DynamicApi.CreateObject('RealmNamedFileUsage')
-                $usage.DynamicApi.Set('Filename', [Realms.RealmValue]([string]$entry.name))
-                $usage.DynamicApi.Set('File', [Realms.RealmValue]::Object($file))
-                $set.DynamicApi.GetList[Realms.IRealmObjectBase]('Files').Add($usage)
-            }
-        }
-        $transaction.Commit()
-    } finally { $transaction.Dispose() }
-} finally { $realm.Dispose() }
-'''
+    def test_api_patch_distinguishes_beatmapset_owner_and_guest_difficulty_mapper(self):
+        gd_patch = td._api_metadata_patch({
+            "beatmap": {"id": 1001, "user_id": 222},
+            "beatmapset": {"user_id": 111},
+        })
+        self.assertEqual(gd_patch["BeatmapSetUserId"], 111)
+        self.assertEqual(gd_patch["UserId"], 222)
+        owner_only = td._api_metadata_patch({
+            "beatmap": {"id": 1002},
+            "beatmapset": {"user_id": 111},
+        })
+        self.assertEqual(owner_only["BeatmapSetUserId"], 111)
+        self.assertEqual(owner_only["UserId"], 111)
 
 
 class NativeLazerTests(ImportFixtureCase):
     def setUp(self):
         super().setUp()
+        from desktop import lazer_reader as lr
+
         self.lazer = self.sources / "lazer"
         self.lazer.mkdir()
         (self.lazer / "files").mkdir()
         try:
-            self.assembly, self.host = td._lazer_runtime(self.lazer)
-        except td.LazerInstallError as exc:
-            self.skipTest(f"Native integration requires installed lazer Realm and pwsh: {exc}")
+            self.helper = lr.resolve_lazer_reader_exe()
+        except lr.LazerReaderMissingError as exc:
+            self.skipTest(str(exc))
         self.audio_bytes = b"actual hash-store audio bytes"
         self.osu_bytes = OSU_TEMPLATE.format(audio='"Media\\\\song.mp3"', mode=0,
                                              version="Insane", map_id=9931, set_id=993,
@@ -1020,15 +1233,23 @@ class NativeLazerTests(ImportFixtureCase):
         path.write_bytes(content)
         return {"name": name, "hash": digest}
 
-    def write_database(self, script_content=_LAZER_FIXTURE_WRITER):
+    def write_database(self, *, files_property_name="Files"):
+        from desktop import lazer_reader as lr
+
         manifest = self.root / "fixture-input.json"
-        manifest.write_text(json.dumps(self.records), encoding="utf-8")
-        script = self.root / "write-fixture.ps1"
-        script.write_text(script_content, encoding="utf-8")
-        process = subprocess.run([self.host, "-NoProfile", "-NonInteractive", "-File", str(script),
-                                  "-RealmAssembly", str(self.assembly), "-Database",
-                                  str(self.lazer / "client.realm"), "-Manifest", str(manifest)],
-                                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+        payload = {
+            "schema": "manifest",
+            "include_collections": False,
+            "files_property_name": files_property_name,
+            "sets": self.records,
+        }
+        manifest.write_text(json.dumps(payload), encoding="utf-8")
+        db_path = self.lazer / "client.realm"
+        db_path.unlink(missing_ok=True)
+        process = lr.run_lazer_helper_cli(
+            "write-fixture", "--database", str(db_path),
+            "--input", str(manifest), timeout=60,
+        )
         self.assertEqual(process.returncode, 0, process.stderr)
 
     def test_real_realm_import_reconstructs_maps_and_nested_audio_read_only(self):
@@ -1095,7 +1316,7 @@ class NativeLazerTests(ImportFixtureCase):
         self.assertEqual((preview.mapsets, preview.beatmaps), (0, 0))
 
     def test_unknown_realm_schema_provides_export_fallback(self):
-        self.write_database(_LAZER_FIXTURE_WRITER.replace("'Files'", "'UnsupportedFiles'"))
+        self.write_database(files_property_name="UnsupportedFiles")
         before = self.snapshot(self.lazer)
         with self.assertRaisesRegex(td.LazerInstallError, "unsupported Realm schema"):
             td.import_dataset(self.lazer, self.output)
@@ -1103,24 +1324,26 @@ class NativeLazerTests(ImportFixtureCase):
         self.assertFalse(self.output.exists())
 
     def test_cancellation_terminates_native_reader_and_preserves_storage(self):
+        from desktop import lazer_reader as lr
+
         self.write_database()
         before = self.snapshot(self.lazer)
-        slow_reader = td._LAZER_READER.replace("$ErrorActionPreference = 'Stop'",
-                                               "Start-Sleep -Seconds 30\n$ErrorActionPreference = 'Stop'")
         started = time.monotonic()
         processes = []
-        popen = subprocess.Popen
+        real_popen = subprocess.Popen
 
-        def launch(*args, **kwargs):
-            process = popen(*args, **kwargs)
+        def launch(*_args, **_kwargs):
+            process = real_popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
             processes.append(process)
             return process
 
-        with patch.object(td, "_LAZER_READER", slow_reader), patch.object(
-                td.subprocess, "Popen", side_effect=launch):
+        with patch.object(lr.subprocess, "Popen", side_effect=launch):
             with self.assertRaises(td.ImportCancelled):
                 td.import_dataset(self.lazer, self.output,
-                                  cancel=lambda: time.monotonic() - started > 0.5)
+                                  cancel=lambda: time.monotonic() - started > 0.25)
         self.assertTrue(processes)
         self.assertTrue(all(process.poll() is not None for process in processes))
         self.assertLess(time.monotonic() - started, 10)

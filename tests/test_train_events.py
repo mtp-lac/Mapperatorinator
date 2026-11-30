@@ -197,6 +197,47 @@ class TrainingEventEmitterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Terminal status"):
             emitter.emit_terminal("train_step")
 
+    def test_current_telemetry_survives_disconnect_and_terminal_merge(self):
+        with tempfile.TemporaryDirectory() as directory:
+            status_path = Path(directory) / ".run1.status.json"
+            started_at = "2026-01-01T00:00:00Z"
+            status_path.write_text(json.dumps({"status": "running", "run_id": "run1", "started_at": started_at}))
+            env = {train_events.STATUS_FILE_ENV_VAR: str(status_path), "MAPPERATORINATOR_RUN_ID": "run1"}
+
+            class BrokenStream:
+                def write(stream, text):
+                    self.assertTrue(status_path.is_file())
+                    raise BrokenPipeError("disconnected")
+
+                def flush(stream):
+                    raise AssertionError("write already failed")
+
+            emitter = train_events.TrainingEventEmitter(True, stream=BrokenStream(), clock=lambda: FIXED_CLOCK)
+            with unittest.mock.patch.dict(os.environ, env, clear=True):
+                self.assertFalse(emitter.emit("train_step", step=12, total_steps=100, metrics={"train/loss": .25}))
+                self.assertFalse(emitter.emit("eval", step=12, metrics={"test/loss": .3}))
+                self.assertFalse(emitter.emit("checkpoint", step=12,
+                                              checkpoint_path="/runs/run1/checkpoint", lora_path="/runs/run1/checkpoint/lora"))
+                self.assertFalse(emitter.emit_terminal("cancelled", step=12))
+            record = json.loads(status_path.read_text())
+            self.assertEqual(record["status"], "cancelled")
+            self.assertEqual(record["started_at"], started_at)
+            self.assertEqual(record["step"], 12)
+            self.assertEqual(record["total_steps"], 100)
+            self.assertEqual(record["metrics"], {"train/loss": .25, "test/loss": .3})
+            self.assertEqual(record["lora_path"], "/runs/run1/checkpoint/lora")
+            self.assertEqual(record["checkpoint_path"], "/runs/run1/checkpoint")
+            self.assertEqual(record["updated_at"], _expected_timestamp())
+
+    def test_broken_flush_cannot_abort_training_events(self):
+        class BrokenFlush(io.StringIO):
+            def flush(self):
+                raise OSError("stream unavailable")
+
+        emitter = train_events.TrainingEventEmitter(True, stream=BrokenFlush())
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(emitter.emit("train_step", step=1))
+
     def test_status_write_is_noop_for_standalone_runs(self):
         self.assertFalse(train_events.save_training_status("completed", env={}))
 

@@ -9,7 +9,7 @@ import sys
 
 import yaml
 
-from desktop.core import ROOT
+from desktop.core import ROOT, _number
 
 TRAINING_DEFAULTS = {
     "backend": "local_python",
@@ -27,7 +27,7 @@ TRAINING_DEFAULTS = {
     "config_yaml": "",
     "source_type": "stable",
     "source_path": "",
-    "status": "graveyard",
+    "status": "ranked",
     "mapper_id": -1,
     "year": "",
     "wandb_mode": "offline",
@@ -38,13 +38,62 @@ SOURCE_TYPES = {"stable", "lazer", "map_folder", "osz"}
 STATUSES = {"graveyard", "wip", "pending", "ranked", "approved", "qualified", "loved"}
 
 
+def _merge_config(base, overlay):
+    result = deepcopy(base)
+    for key, value in overlay.items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = _merge_config(result[key], value)
+        else:
+            result[key] = deepcopy(value)
+    return result
+
+
+def _training_preset_config(name, *, cache=None, stack=()):
+    """Read training YAML inheritance without importing Hydra or model modules."""
+    cache = {} if cache is None else cache
+    if name in cache:
+        return deepcopy(cache[name])
+    if name in stack or not isinstance(name, str) or not re.fullmatch(r"[\w-]+", name):
+        raise ValueError(f"Invalid or cyclic training preset: {name}")
+    path = ROOT / "configs" / "train" / f"{name}.yaml"
+    try:
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise ValueError(f"Could not read training preset {name}: {exc}") from None
+    if not isinstance(document, dict):
+        raise ValueError(f"Training preset {name} must be a YAML mapping")
+    defaults = document.get("defaults", [])
+    if not isinstance(defaults, list):
+        raise ValueError(f"Training preset {name} defaults must be a list")
+    own = {key: value for key, value in document.items() if key not in {"defaults", "hydra"}}
+    result = {}
+    for entry in defaults:
+        if entry == "_self_":
+            result = _merge_config(result, own)
+        elif isinstance(entry, str) and entry != "/train/base@_here_":
+            result = _merge_config(result, _training_preset_config(entry, cache=cache, stack=(*stack, name)))
+        # Model-group mappings and the registered base schema do not supply
+        # the training fields checked by this lightweight preflight.
+    if "_self_" not in defaults:
+        result = _merge_config(result, own)
+    cache[name] = result
+    return deepcopy(result)
+
+
 def list_training_presets() -> list[str]:
-    """List named YAML configs that can be used as training presets."""
-    config_dir = ROOT / "configs" / "train"
-    return sorted(
-        path.stem for path in config_dir.glob("*.yaml")
-        if path.stem not in {"base", "default"}
-    )
+    """List YAML presets whose effective configuration enables LoRA."""
+    result = []
+    cache = {}
+    for path in sorted((ROOT / "configs" / "train").glob("*.yaml")):
+        if path.stem in {"base", "default"}:
+            continue
+        try:
+            config = _training_preset_config(path.stem, cache=cache)
+        except ValueError:
+            continue
+        if config.get("enable_lora") is True:
+            result.append(path.stem)
+    return result
 
 
 def load_training_preset(name: str) -> str:
@@ -89,7 +138,7 @@ def _positive_integer(value, key):
         raise ValueError(f"{key} must be a positive integer")
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError(f"{key} must be a positive integer") from None
     if parsed <= 0 or str(value).strip() not in {str(parsed), f"{parsed}.0"}:
         raise ValueError(f"{key} must be a positive integer")
@@ -101,7 +150,7 @@ def _nonnegative_integer(value, key):
         raise ValueError(f"{key} must be a non-negative integer")
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError(f"{key} must be a non-negative integer") from None
     if parsed < 0 or str(value).strip() not in {str(parsed), f"{parsed}.0"}:
         raise ValueError(f"{key} must be a non-negative integer")
@@ -133,6 +182,8 @@ def validate_training_settings(settings: dict, *, check_paths=True) -> dict:
 
     ``run_output`` is always a host path for GUI logs and run records. The
     ``target_*`` paths are separate POSIX paths used only by container runtimes.
+    Validation uses inherited preset values merged with editor overrides; the
+    returned ``config`` remains the overrides for worker-side Hydra composition.
     """
     values = load_training_settings(settings)
     if values["backend"] not in BACKENDS:
@@ -148,7 +199,7 @@ def validate_training_settings(settings: dict, *, check_paths=True) -> dict:
         raise ValueError("Mapper ID must be an integer")
     try:
         mapper_id = int(values["mapper_id"])
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError("Mapper ID must be an integer") from None
     if str(values["mapper_id"]).strip() not in {str(mapper_id), f"{mapper_id}.0"}:
         raise ValueError("Mapper ID must be an integer")
@@ -198,10 +249,20 @@ def validate_training_settings(settings: dict, *, check_paths=True) -> dict:
         if not (host_dataset / "metadata.parquet").is_file():
             raise ValueError("Dataset must contain metadata.parquet")
 
+    validate_run_name(values["run_name"])
+    if backend != "local_python":
+        from desktop import training_backends as backends
+
+        mappings = backends.default_mappings(ROOT) if backend == "docker_compose" else ()
+        target = backends.target_from_settings(values, mappings=mappings)
+        if backend == "docker_compose" and not values["target_dataset_path"]:
+            backends.map_to_target(target, normalized_local_path(dataset_path))
+
     config_text = str(values["config_yaml"] or "").strip()
-    preset_config = parse_training_yaml(load_training_preset(values["preset"]))
-    config = parse_training_yaml(config_text) if config_text else deepcopy(preset_config)
-    enable_lora = config.get("enable_lora", preset_config.get("enable_lora", False))
+    preset_config = _training_preset_config(values["preset"])
+    overrides = parse_training_yaml(config_text) if config_text else parse_training_yaml(load_training_preset(values["preset"]))
+    config = _merge_config(preset_config, overrides)
+    enable_lora = config.get("enable_lora", False)
     if enable_lora is not True:
         raise ValueError("The Training workspace requires enable_lora: true")
     if values["wandb_mode"] not in {"offline", "online", "disabled"}:
@@ -213,7 +274,7 @@ def validate_training_settings(settings: dict, *, check_paths=True) -> dict:
     if mixed_precision not in {None, "", "no", "fp16", "bf16", "fp8"}:
         raise ValueError("mixed_precision must be no, fp16, bf16, fp8, or inherited from the preset")
 
-    optim = config.get("optim", {}) or {}
+    optim = config.get("optim", {})
     if not isinstance(optim, dict):
         raise ValueError("optim must be a YAML mapping")
     batch_size = (
@@ -232,8 +293,25 @@ def validate_training_settings(settings: dict, *, check_paths=True) -> dict:
         microbatch = None
     if "total_steps" in optim:
         _positive_integer(optim["total_steps"], "optim.total_steps")
+    for key in ("base_lr", "base_lr_2"):
+        if key in optim:
+            number = _number(optim[key], f"optim.{key}", float, 0, None)
+            if number is None or number <= 0:
+                raise ValueError(f"optim.{key} must be a finite positive number")
+    lora = config.get("lora", {})
+    if not isinstance(lora, dict):
+        raise ValueError("lora must be a YAML mapping")
+    if "r" in lora:
+        _positive_integer(lora["r"], "lora.r")
+    if "lora_alpha" in lora:
+        alpha = _number(lora["lora_alpha"], "lora.lora_alpha", float, 0, None)
+        if alpha is None or alpha <= 0:
+            raise ValueError("lora.lora_alpha must be a finite positive number")
+    if "lora_dropout" in lora:
+        if _number(lora["lora_dropout"], "lora.lora_dropout", float, 0, 1) is None:
+            raise ValueError("lora.lora_dropout must be a finite number between 0 and 1")
 
-    logging = config.get("logging", {}) or {}
+    logging = config.get("logging", {})
     if not isinstance(logging, dict):
         raise ValueError("logging must be a YAML mapping")
     if "every_steps" in logging:
@@ -241,20 +319,24 @@ def validate_training_settings(settings: dict, *, check_paths=True) -> dict:
     if logging.get("mode") not in {None, "", "offline", "online", "disabled"}:
         raise ValueError("logging.mode must be offline, online, or disabled")
     for section_name in ("eval", "checkpoint"):
-        section = config.get(section_name, {}) or {}
+        section = config.get(section_name, {})
         if not isinstance(section, dict):
             raise ValueError(f"{section_name} must be a YAML mapping")
         if "every_steps" in section:
             _positive_integer(section["every_steps"], f"{section_name}.every_steps")
-    evaluation = config.get("eval", {}) or {}
+    evaluation = config.get("eval", {})
+    if "every_steps" in evaluation and "every_steps" in logging:
+        if (_positive_integer(evaluation["every_steps"], "eval.every_steps")
+                % _positive_integer(logging["every_steps"], "logging.every_steps")):
+            raise ValueError("eval.every_steps must be divisible by logging.every_steps")
     if "steps" in evaluation:
         _positive_integer(evaluation["steps"], "eval.steps")
-    dataloader = config.get("dataloader", {}) or {}
+    dataloader = config.get("dataloader", {})
     if not isinstance(dataloader, dict):
         raise ValueError("dataloader must be a YAML mapping")
     if "num_workers" in dataloader:
         _nonnegative_integer(dataloader["num_workers"], "dataloader.num_workers")
-    data = config.get("data", {}) or {}
+    data = config.get("data", {})
     if not isinstance(data, dict):
         raise ValueError("data must be a YAML mapping")
     if data.get("dataset_type", "mmrs") not in {"mmrs", "ors", "web"}:
@@ -270,7 +352,7 @@ def validate_training_settings(settings: dict, *, check_paths=True) -> dict:
     values.update(mapper_id=mapper_id, run_output=str(run_output))
     return {
         "settings": values,
-        "config": config,
+        "config": overrides,
         "derived": {"microbatch": microbatch},
     }
 

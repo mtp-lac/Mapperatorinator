@@ -1,5 +1,6 @@
 """CPU-only contracts for desktop settings and the one-shot worker."""
 
+import ast
 from contextlib import contextmanager, redirect_stdout
 from enum import Enum
 import io
@@ -55,7 +56,10 @@ class SettingsTests(unittest.TestCase):
     def test_fast_loop_options_round_trip_and_typed_validation(self):
         for key in ("fast_decoder_loop", "super_timing_fast_loop"):
             with self.subTest(key=key):
-                self.assertIs(core.DEFAULTS[key], False)
+                self.assertIsNone(core.DEFAULTS[key])
+                self.assertNotIn(key, self.validate())
+                self.assertNotIn(key, self.validate(**{key: None}))
+                self.assertIsNone(core.load_settings(core.export_settings({key: None}))[key])
                 settings = core.load_settings({key: True})
                 exported = core.export_settings(settings)
                 self.assertIs(exported["settings"][key], True)
@@ -132,7 +136,8 @@ class SettingsTests(unittest.TestCase):
     def test_mode_specific_fields(self):
         for mode in range(4):
             result = self.validate(gamemode=mode, hold_note_ratio="0", scroll_speed_ratio="0")
-            self.assertEqual("circle_size" in result, mode == 0)
+            self.assertEqual("circle_size" in result, mode in {0, 2})
+            self.assertEqual("approach_rate" in result, mode in {0, 2})
             self.assertEqual("keycount" in result, mode == 3)
             self.assertEqual("hold_note_ratio" in result, mode == 3)
             self.assertEqual("scroll_speed_ratio" in result, mode in {1, 3})
@@ -182,6 +187,41 @@ class SettingsTests(unittest.TestCase):
         self.assertFalse(self.validate(export_osz="false")["export_osz"])
         self.assertTrue(self.validate(hitsounded="on")["hitsounded"])
 
+    def test_automatic_compute_validation_never_probes_torch(self):
+        with (patch.object(core, "check_bf16_support", side_effect=AssertionError("GUI probe")),
+              patch.object(core, "optimal_compute_settings", side_effect=AssertionError("GUI probe"))):
+            result = self.validate(precision="auto", device="auto")
+        self.assertEqual((result["precision"], result["device"]), ("auto", "auto"))
+        source = ("import sys; from desktop.core import validate_settings; "
+                  "result=validate_settings({'audio_path':'song.mp3','precision':'auto','device':'auto'},check_paths=False); "
+                  "assert result['precision']=='auto' and result['device']=='auto'; "
+                  "assert 'torch' not in sys.modules")
+        process = subprocess.run([sys.executable, "-c", source], cwd=core.ROOT, capture_output=True, text=True)
+        self.assertEqual(process.returncode, 0, process.stderr)
+
+    def test_import_validates_all_list_items_before_returning_settings(self):
+        malformed = ([123], ["style/messy", False], [{}], [""], "style/messy")
+        for key in ("descriptors", "negative_descriptors", "in_context", "output_type"):
+            for value in malformed:
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    core.load_settings({key: value})
+        for key in ("positive", "negative"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                core.load_settings({"settings": {}, "descriptors": {key: [123]}})
+        with self.assertRaises(ValueError):
+            core.load_settings({"settings": {}, "inContextOptions": [False]})
+        self.assertEqual(core.load_settings({"in_context_options": False})["in_context"], [])
+        self.assertEqual(core.load_settings({"in_context_options": "TIMING"})["in_context"], ["TIMING"])
+
+    def test_v30_timing_only_requires_super_timing(self):
+        for output in (["TIMING"], ["TIMING", "timing"]):
+            with self.subTest(output=output), self.assertRaisesRegex(ValueError, "super_timing"):
+                self.validate(model="v30", output_type=output, super_timing=False)
+        self.assertEqual(self.validate(model="v30", output_type=["TIMING"], super_timing=True)["output_type"], ["TIMING"])
+        for model in core.MODELS:
+            with self.subTest(model=model), self.assertRaisesRegex(ValueError, "in_context"):
+                self.validate(model=model, beatmap_path="ref.osu", in_context=["MAP"])
+
     def test_bf16_support_configuration_option_and_caching(self):
         prev_bf16 = core._BF16_CACHE
         prev_compute = core._COMPUTE_CACHE
@@ -205,7 +245,7 @@ class SettingsTests(unittest.TestCase):
                 self.assertTrue(info["supported"])
                 self.assertEqual(info["gpu_name"], "RTX Test 4090")
                 self.assertEqual(info["compute_capability"], "8.9")
-                self.assertEqual(self.validate(precision="auto")["precision"], "bf16")
+                self.assertEqual(self.validate(precision="auto")["precision"], "auto")
                 self.assertEqual(core.optimal_compute_settings(use_cache=False), {"device": "cuda", "precision": "bf16"})
 
                 # Subsequent cached calls return the cached values even if hardware probe changes.
@@ -219,7 +259,7 @@ class SettingsTests(unittest.TestCase):
                 refreshed = core.check_bf16_support(use_cache=False)
                 self.assertFalse(refreshed["supported"])
                 self.assertEqual(refreshed["gpu_name"], "Legacy GPU")
-                self.assertEqual(self.validate(precision="auto")["precision"], "fp32")
+                self.assertEqual(self.validate(precision="auto")["precision"], "auto")
                 self.assertEqual(core.optimal_compute_settings(use_cache=False), {"device": "cuda", "precision": "fp32"})
 
                 # MPS and CPU fallbacks.
@@ -273,17 +313,65 @@ class ReferenceTests(unittest.TestCase):
         background.write_bytes(b"image placeholder")
         lora = self.root / "LoRA"
         lora.mkdir()
-        weights = lora / "adapter.safetensors"
+        (lora / "adapter_config.json").write_text('{"peft_type": "LORA"}', encoding="utf-8")
+        weights = lora / "adapter_model.safetensors"
         weights.write_bytes(b"weights placeholder")
         for path in (lora, weights):
             result = core.validate_settings({"audio_path": str(self.audio), "background_image": str(background), "lora_path": str(path)})
             self.assertEqual(result["background"], str(background))
-            self.assertEqual(result["lora_path"], str(path))
+            self.assertEqual(result["lora_path"], str(lora))
         for changes in ({"audio_path": str(self.root)}, {"background_image": str(self.root)},
                         {"lora_path": str(self.root / "missing")}, {"output_path": str(self.audio)},
                         {"output_path": str(self.audio / "subdir")}, {"beatmap_path": str(self.audio)}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 core.validate_settings({"audio_path": str(self.audio), **changes})
+
+    def test_lora_adapter_config_and_repo_id_validation(self):
+        lora = self.root / "adapter"
+        lora.mkdir()
+        weights = lora / "adapter_model.bin"
+        weights.touch()
+        config = lora / "adapter_config.json"
+        for content in (None, "bad json", "[]"):
+            if content is not None:
+                config.write_text(content, encoding="utf-8")
+            for path in (lora, weights):
+                with self.subTest(content=content, path=path), self.assertRaisesRegex(ValueError, "adapter_config"):
+                    core.normalize_lora_path(str(path))
+        config.write_text('{"peft_type":"LORA"}', encoding="utf-8")
+        self.assertEqual(core.normalize_lora_path(str(weights)), str(lora))
+        for repo in ("owner/adapter", "owner-name/my_adapter.v2", "owner/_adapter_"):
+            with self.subTest(repo=repo):
+                result = core.validate_settings({"audio_path": str(self.audio), "lora_path": repo})
+                self.assertEqual(result["lora_path"], repo)
+        for repo in (
+            "owner/repo/extra", "owner/../repo", "owner/repo--bad",
+            "https://host/repo", "foo/bar.safetensors", "foo/bar.bin", "音楽/adapter",
+        ):
+            with self.subTest(repo=repo), self.assertRaises(ValueError):
+                core.normalize_lora_path(repo)
+        # An existing relative local directory takes precedence over a repo ID.
+        local = self.root / "owner" / "adapter"
+        local.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "adapter_config"):
+            core.normalize_lora_path("owner/adapter", base=self.root)
+
+    def test_reference_fill_clears_stale_values_preserves_output_and_uses_integer_keys(self):
+        self.reference.write_text("[General]\nAudioFilename: song.mp3\nPreviewTime:\n[Metadata]\nTitle:\n[Difficulty]\nCircleSize:\n", encoding="utf-8")
+        info = core.read_reference(self.reference)
+        self.assertEqual(info["gamemode"], 0)
+        for key in (*core._TEXT, "circle_size", "preview_time", "keycount"):
+            self.assertEqual(info[key], "", key)
+        self.assertNotIn("output_path", info)
+        settings = core.load_settings({"output_path": "chosen-output", "title": "stale title"})
+        settings.update({key: value for key, value in info.items() if key in settings and value is not None})
+        self.assertEqual(settings["output_path"], "chosen-output")
+        self.assertEqual(settings["title"], "")
+        self.reference.write_text("[General]\nMode:3\n[Difficulty]\nCircleSize:7\n", encoding="utf-8")
+        info = core.read_reference(self.reference)
+        self.assertEqual(info["keycount"], 7)
+        self.assertIs(type(info["keycount"]), int)
+        self.assertEqual(str(info["keycount"]), "7")
 
     def test_missing_audio_and_unsafe_reference_audio(self):
         self.audio.unlink()
@@ -333,6 +421,111 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(core.descriptor_catalog("v30"), [])
         with patch.object(core, "ROOT", self.root):
             self.assertEqual(core.descriptor_catalog("v32"), [])
+
+
+class InferenceSettingsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Exercise inference's pure configuration functions without loading the
+        # model stack, downloading artifacts, or requiring a physical GPU.
+        tree = ast.parse((core.ROOT / "inference.py").read_text(encoding="utf-8"))
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in {"_cuda_native_bf16", "compile_device_and_seed", "compile_paths"}]
+        cls.functions = compile(ast.Module(body=functions, type_ignores=[]), "inference.py", "exec")
+
+    def environment(self, *, cuda=True, native_bf16=True):
+        selected = []
+        cuda_stub = types.SimpleNamespace(
+            is_available=lambda: cuda, device_count=lambda: 3,
+            set_device=selected.append, is_bf16_supported=lambda **kwargs: native_bf16,
+        )
+        environment = {
+            "InferenceConfig": object, "Path": Path, "re": __import__("re"),
+            "torch": types.SimpleNamespace(cuda=cuda_stub, mps=types.SimpleNamespace(is_available=lambda: False)),
+            "is_flash_attn_2_available": lambda: True,
+            "normalize_lora_path": core.normalize_lora_path,
+        }
+        exec(self.functions, environment)
+        return environment, selected
+
+    def test_indexed_cuda_preserves_precision_fast_loop_and_attention(self):
+        for precision in ("auto", "bf16", "fp16"):
+            environment, selected = self.environment()
+            args = types.SimpleNamespace(device="cuda:2", precision=precision, fast_decoder_loop=True,
+                                         attn_implementation="auto", seed=1)
+            environment["compile_device_and_seed"](args, verbose=False)
+            self.assertEqual(args.device, "cuda:2")
+            self.assertEqual(selected, [2])
+            self.assertEqual(args.precision, "fp16" if precision == "fp16" else "bf16")
+            self.assertTrue(args.fast_decoder_loop)
+            self.assertEqual(args.attn_implementation, "flash_attention_2")
+
+    def test_auto_precision_legacy_cuda_and_unavailable_index_fallback(self):
+        for device, cuda, expected_device in (("cuda:2", True, "cuda:2"),
+                                               ("cuda:9", True, "cpu"),
+                                               ("auto", False, "cpu")):
+            environment, _ = self.environment(cuda=cuda, native_bf16=False)
+            args = types.SimpleNamespace(device=device, precision="auto", fast_decoder_loop=True,
+                                         attn_implementation="auto", seed=1)
+            environment["compile_device_and_seed"](args, verbose=False)
+            self.assertEqual(args.device, expected_device)
+            self.assertEqual(args.precision, "fp32")
+            self.assertEqual(args.fast_decoder_loop, expected_device.startswith("cuda"))
+            self.assertEqual(args.attn_implementation, "sdpa")
+
+    def test_switching_from_indexed_cuda_back_to_cuda_or_auto_resets_device_zero(self):
+        environment, selected = self.environment()
+        for device in ("cuda:1", "cuda", "cuda:2", "auto"):
+            args = types.SimpleNamespace(device=device, precision="auto", fast_decoder_loop=True,
+                                         attn_implementation="auto", seed=1)
+            environment["compile_device_and_seed"](args, verbose=False)
+        self.assertEqual(selected, [1, 0, 2, 0])
+
+    def test_inference_normalizes_adapter_file_and_keeps_hf_repo(self):
+        environment, _ = self.environment()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            audio = root / "song.mp3"
+            audio.touch()
+            (root / "adapter_config.json").write_text('{"peft_type":"LORA"}', encoding="utf-8")
+            weights = root / "adapter_model.safetensors"
+            weights.touch()
+            for lora, expected in ((str(weights), str(root)), ("owner/adapter", "owner/adapter")):
+                args = types.SimpleNamespace(lora_path=lora, audio_path=str(audio), beatmap_path="", output_path="")
+                environment["compile_paths"](args)
+                self.assertEqual(args.lora_path, expected)
+                self.assertEqual(args.output_path, str(root))
+
+
+class DescriptorStateTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            from PyQt6.QtWidgets import QApplication
+        except ImportError:
+            raise unittest.SkipTest("PyQt6 is not installed")
+        cls.application = QApplication.instance() or QApplication([])
+
+    def test_invalid_selection_leaves_panel_states_and_widgets_unchanged(self):
+        from desktop.descriptors import DescriptorPanel
+
+        panel = DescriptorPanel()
+        self.addCleanup(panel.deleteLater)
+        panel.set_catalog("v32", 0)
+        panel.set_selections(["style/messy"], ["expression/simple"])
+        states, selections = dict(panel._states), panel.selections()
+        notice = panel.notice.text()
+        for positive, negative in (([123], []), (["style/clean"], [False]),
+                                   ([{}], []), ("style/clean", [])):
+            with self.subTest(positive=positive, negative=negative), self.assertRaises(ValueError):
+                panel.set_selections(positive, negative)
+            self.assertEqual(panel._states, states)
+            self.assertEqual(panel.selections(), selections)
+            self.assertEqual(panel.notice.text(), notice)
+        # A failed import cannot poison a subsequent model/mode Qt slot.
+        panel.set_catalog("v32", 1)
+        panel.set_catalog("v32", 0)
+        self.assertEqual(panel.selections(), selections)
 
 
 class WorkerTests(unittest.TestCase):

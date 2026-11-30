@@ -8,6 +8,9 @@ import uuid
 from functools import reduce
 from pathlib import Path
 import random
+import re
+
+from desktop.core import normalize_lora_path
 
 import hydra
 import torch
@@ -90,6 +93,7 @@ def compile_device_and_seed(args: InferenceConfig, verbose=True):
     message = None
     if args.device == "auto":
         if torch.cuda.is_available():
+            torch.cuda.set_device(0)
             message = "Using CUDA for inference (auto-selected)."
             args.device = "cuda"
         elif torch.mps.is_available():
@@ -99,10 +103,16 @@ def compile_device_and_seed(args: InferenceConfig, verbose=True):
             message = "Using CPU for inference (auto-selected fallback)."
             args.device = "cpu"
     elif args.device != "cpu":
-        if args.device == "cuda":
-            if not torch.cuda.is_available():
-                message = "CUDA is not available. Falling back to CPU."
+        if re.fullmatch(r"cuda(?::\d+)?", args.device):
+            index = int(args.device.split(":", 1)[1]) if ":" in args.device else None
+            if not torch.cuda.is_available() or (index is not None and index >= torch.cuda.device_count()):
+                message = f"Requested CUDA device '{args.device}' is not available. Falling back to CPU."
                 args.device = "cpu"
+            else:
+                # Native precision probes and CUDA graph allocation must use the
+                # selected GPU, including resetting back to GPU 0 when returning
+                # from an indexed device.
+                torch.cuda.set_device(0 if index is None else index)
         elif args.device == "mps":
             if not torch.mps.is_available():
                 message = "MPS is not available. Falling back to CPU."
@@ -119,10 +129,13 @@ def compile_device_and_seed(args: InferenceConfig, verbose=True):
     # (Ampere or newer on NVIDIA); emulated bf16 on older GPUs is slower than
     # fp32. Fall back to fp32 there rather than risk fp16 numerics.
     message = None
-    if args.precision in ("bf16", "fp16") and args.device != "cuda":
+    cuda_device = args.device == "cuda" or args.device.startswith("cuda:")
+    if args.precision == "auto":
+        args.precision = "bf16" if cuda_device and _cuda_native_bf16() else "fp32"
+    if args.precision in ("bf16", "fp16") and not cuda_device:
         message = f"{args.precision} precision requires CUDA; using fp32 on '{args.device}'."
         args.precision = "fp32"
-    elif args.precision == "bf16" and args.device == "cuda" and not _cuda_native_bf16():
+    elif args.precision == "bf16" and cuda_device and not _cuda_native_bf16():
         message = ("GPU does not natively support bf16; falling back to fp32. "
                    "Set precision=fp16 manually if your GPU has fast fp16.")
         args.precision = "fp32"
@@ -133,14 +146,14 @@ def compile_device_and_seed(args: InferenceConfig, verbose=True):
     # The fast decoder loop uses CUDA graphs, which need a CUDA device. On CUDA
     # devices where graph capture fails at runtime (e.g. some ROCm setups) it
     # falls back to the stock generate loop on its own.
-    if args.fast_decoder_loop and args.device != "cuda":
+    if args.fast_decoder_loop and not cuda_device:
         if verbose:
             print(f"fast_decoder_loop requires CUDA; disabling on '{args.device}'.")
         args.fast_decoder_loop = False
 
     message = None
     if args.attn_implementation == "auto":
-        if args.precision in ("bf16", "fp16") and args.device == "cuda" and is_flash_attn_2_available():
+        if args.precision in ("bf16", "fp16") and cuda_device and is_flash_attn_2_available():
             message = "Using Flash Attention for attention (auto-selected)."
             args.attn_implementation = "flash_attention_2"
         else:
@@ -150,7 +163,7 @@ def compile_device_and_seed(args: InferenceConfig, verbose=True):
         if not is_flash_attn_2_available():
             message = "Flash Attention is not available. Falling back to SDPA."
             args.attn_implementation = "sdpa"
-        elif args.precision not in ("bf16", "fp16") or args.device != "cuda":
+        elif args.precision not in ("bf16", "fp16") or not cuda_device:
             message = "Flash Attention requires bf16/fp16 precision and CUDA device. Falling back to SDPA."
             args.attn_implementation = "sdpa"
 
@@ -164,6 +177,7 @@ def compile_device_and_seed(args: InferenceConfig, verbose=True):
 
 
 def compile_paths(args: InferenceConfig):
+    args.lora_path = normalize_lora_path(args.lora_path, base=Path.cwd())
     # Convert paths to Path objects for easier manipulation
     beatmap_path = Path(args.beatmap_path) if args.beatmap_path else None
     output_path = Path(args.output_path) if args.output_path else None
@@ -714,7 +728,7 @@ def main(args: InferenceConfig):
     if args.generate_positions:
         diff_model, diff_tokenizer = load_diff_model(args.diff_ckpt, args.diffusion, args.device)
 
-        if os.path.exists(args.diff_refine_ckpt):
+        if args.diff_refine_ckpt and os.path.exists(args.diff_refine_ckpt):
             refine_model = load_diff_model(args.diff_refine_ckpt, args.diffusion, args.device)[0]
 
         if args.compile:

@@ -3,7 +3,7 @@
 # Upstream reference (unchanged, kept for fidelity):
 #   compose.yaml   ->  docker compose up -d --force-recreate
 # This file is a second, hardened variant:
-#   docker compose -f compose.training-6gb.yaml up -d --force-recreate
+#   docker compose -f docker/compose.training-6gb.yaml up -d --force-recreate
 #
 # Two build paths:
 #   BLOCK A (default)  : builds Dockerfile locally. Compiles flash-attn==2.8.3 from source
@@ -11,11 +11,11 @@
 #   BLOCK B (fast path): olibomby/mapperatorinator:1.0.2 pre-built image (~10 GB pull).
 #                        Uncomment `image:` below and comment out `build:`.
 #
-# Mount note: this file resolves ../datasets to D:\Torii-Mapperatorinator\datasets
+# Mount note: this file resolves .../datasets to D:\Torii-Mapperatorinator\datasets
 # (same as the upstream compose.yaml). Your actual data lives at
 #   <repo>/datasets/my_dataset
 # so DATASETS_DIR below is overridden to the repo's own datasets folder.
-# Override at runtime:  DATASETS_DIR=/mnt/d/... docker compose -f compose.training-6gb.yaml up -d
+# Override at runtime:  DATASETS_DIR=/mnt/d/... docker compose -f docker/compose.training-6gb.yaml up -d
 
 name: mapperatorinator-train
 
@@ -23,7 +23,7 @@ services:
     mapperatorinator:
         # --- BLOCK A: local build ---
         # build:
-        #     context: .
+        #     context: ..
         # --- BLOCK B: pre-built image (active) ---
         image: olibomby/mapperatorinator:1.0.2
         pull_policy: missing
@@ -46,10 +46,10 @@ services:
 
         volumes:
             # Repo (this folder) -> container
-            - .:/workspace/Mapperatorinator
+            - ..:/workspace/Mapperatorinator
             # Data root. Default points at the repo's OWN datasets folder so that
             # /workspace/datasets/my_dataset and /workspace/datasets/Lasse resolve.
-            - ${DATASETS_DIR:-./datasets}:/workspace/datasets
+            - ${DATASETS_DIR:-../datasets}:/workspace/datasets
             # Persist downloaded HF weights + pip cache across container recreates
             - mapperatorinator_hf_cache:/root/.cache/huggingface
             - mapperatorinator_pip_cache:/root/.cache/pip

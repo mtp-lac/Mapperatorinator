@@ -1,0 +1,1033 @@
+"""Dataset picker Qt tests: mocked scans and API client, no network, no keyring.
+
+Dialog assertions target the installed DatasetPickerModel/MembershipFilterProxy
+contracts (roles, indexes, state, visible keys) rather than tree widgets; the
+model/view contracts themselves are covered in test_dataset_picker_model_qt.py.
+"""
+
+import os
+import time
+import unittest
+from unittest.mock import MagicMock, patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import yaml
+from PyQt6.QtCore import QEventLoop, Qt, QTimer
+from PyQt6.QtWidgets import QApplication, QDialog, QStyleOptionViewItem
+
+from desktop import dataset_picker
+from desktop.dataset_picker import DatasetPickerDialog
+from desktop.dataset_picker_model import ROLE_MAP
+from desktop.osu_api import CLIENT_ID_KEY, CLIENT_SECRET_KEY, InMemoryCredentialStore, OsuApiError
+from desktop.training_library import LibraryCatalog, LocalBeatmap, LocalCollection, ScanSkipped
+from desktop.training_page import TrainingPage
+
+APP = QApplication.instance() or QApplication([])
+APP.setApplicationName("Mapperatorinator Dataset Picker Tests")
+
+MD5_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+MD5_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+MD5_C = "cccccccccccccccccccccccccccccccc"
+MD5_D = "dddddddddddddddddddddddddddddddd"
+MISSING_HASH = "0123456789abcdef0123456789abcdef"
+
+
+def _map(path, md5, *, version="Insane", title="Song", artist="Artist", creator="Mapper",
+         set_id=100, map_id=1000, tags=("mapper", "unrelated"), mode_name="osu"):
+    folder = f"C:/lib/{set_id} {artist} - {title}"
+    return {
+        "path": path, "folder": folder, "file": os.path.basename(path), "md5": md5,
+        "set_id": set_id, "map_id": map_id, "title": title, "title_unicode": "",
+        "artist": artist, "artist_unicode": "", "creator": creator, "version": version,
+        "source": "", "tags": list(tags), "mode": 0, "mode_name": mode_name,
+        "audio": "audio.mp3", "bpm": 180.0, "hp": 5.0, "cs": 4.0, "od": 8.0, "ar": 9.0,
+        "circles": 500, "sliders": 100, "spinners": 2, "first_object_ms": 0,
+        "last_object_ms": 60000, "hit_length": 60, "preview_time": -1,
+    }
+
+
+MAP_A = _map("C:/lib/100/insane.osu", MD5_A, version="Insane", set_id=100, map_id=1000)
+MAP_B = _map("C:/lib/100/easy.osu", MD5_B, version="Easy", set_id=100, map_id=1001)
+MAP_C = _map("C:/lib/200/other.osu", MD5_C, version="Extra", title="Other Song",
+             artist="Other Artist", set_id=200, map_id=2000)
+MAP_NO_ID = _map("C:/lib/300/local.osu", MD5_D, version="Local", title="Local Song",
+                 artist="Local Artist", set_id=-1, map_id=-1)
+
+CATALOG = {
+    "maps": [MAP_A, MAP_B, MAP_C, MAP_NO_ID],
+    "collections": [{
+        "name": "Favourites", "hashes": [MD5_A, MD5_C, MISSING_HASH],
+        "maps": [MAP_A, MAP_C], "missing_hashes": [MISSING_HASH],
+    }],
+    "skipped": [{"path": "C:/lib/broken.osu", "reason": "could not read beatmap: bad"}],
+}
+
+
+class FakeClient:
+    """Offline osu! API double with normalized-shaped payloads."""
+
+    def fetch_tags(self):
+        return {"tag_types": [], "tags": [
+            {"id": 12, "name": "aim", "description": "aim tags", "tag_type_id": 1},
+            {"id": 34, "name": "speed", "description": "speed tags", "tag_type_id": 1},
+        ]}
+
+    def fetch_beatmapset(self, set_id, tag_dictionary=None, include_raw=False):
+        names = tag_dictionary or {}
+        payload = {
+            "id": set_id, "title": "Song", "artist": "Artist", "creator": "Mapper",
+            "tags": "mapper unrelated",
+            "beatmaps": [
+                {"id": 1000, "beatmapset_id": set_id, "mode": "osu", "version": "Insane",
+                 "difficulty_rating": 4.2,
+                 "top_tag_ids": [{"tag_id": 12, "count": 7, "tag_name": names.get(12)},
+                                 {"tag_id": 34, "count": 2, "tag_name": names.get(34)}]},
+                {"id": 1001, "beatmapset_id": set_id, "mode": "osu", "version": "Easy",
+                 "difficulty_rating": 2.1, "top_tag_ids": []},
+            ],
+        }
+        if include_raw:
+            payload["raw"] = {"beatmaps": [{"id": 1000, "checksum": MD5_A},
+                                           {"id": 1001, "checksum": MD5_B}]}
+        return payload
+
+
+def _wait(signal, timeout=5000):
+    """Run the event loop until ``signal`` fires or the watchdog elapses."""
+    loop = QEventLoop()
+    signal.connect(loop.quit)
+    QTimer.singleShot(timeout, loop.quit)
+    loop.exec()
+
+
+def _spin_until(condition, timeout=5000):
+    deadline = time.monotonic() + timeout / 1000
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        APP.processEvents()
+        time.sleep(0.01)
+    return False
+
+
+def _visible_difficulties(dialog):
+    """Difficulty keys the membership proxy currently lets through."""
+    proxy = dialog._proxy
+    keys = set()
+    for group in range(proxy.rowCount()):
+        parent = proxy.index(group, 0)
+        for row in range(proxy.rowCount(parent)):
+            keys.add(proxy.data(proxy.index(row, 0, parent), ROLE_MAP))
+    return keys
+
+
+def _check_state(dialog, map_dict):
+    return dialog._model.data(dialog._model.index_for_key(dataset_picker._map_key(map_dict)),
+                              Qt.ItemDataRole.CheckStateRole)
+
+
+class PickerDialogTests(unittest.TestCase):
+    def setUp(self):
+        self.store = InMemoryCredentialStore()
+        self._dialogs = []
+        self.dialog = self._make(scan_function=lambda source_type, path, cancel: CATALOG)
+
+    def tearDown(self):
+        for dialog in self._dialogs:
+            dialog.shutdown()
+            dialog.deleteLater()
+        APP.processEvents()
+
+    def _make(self, **kwargs):
+        kwargs.setdefault("credential_store", self.store)
+        dialog = DatasetPickerDialog(**kwargs)
+        self._dialogs.append(dialog)
+        return dialog
+
+    def _scan(self, dialog=None):
+        dialog = dialog or self.dialog
+        if not dialog.path_edit.text().strip():
+            dialog.path_edit.setText("C:/lib")
+        dialog.scan_button.click()
+        _wait(dialog.scan_finished)
+        self.assertIsNone(dialog._scan_thread)
+
+    def _connect(self, dialog=None):
+        dialog = dialog or self.dialog
+        dialog.client_id_edit.setText("12345")
+        dialog.client_secret_edit.setText("s3cret-value")
+        results = []
+        dialog.connection_tested.connect(results.append)
+        dialog.connect_button.click()
+        _wait(dialog.connection_tested)
+        return results
+
+    def _item_for(self, map_dict, dialog=None):
+        dialog = dialog or self.dialog
+        return dialog._model.index_for_key(dataset_picker._map_key(map_dict))
+
+    def _check(self, map_dict, dialog=None):
+        dialog = dialog or self.dialog
+        dialog._model.setData(self._item_for(map_dict, dialog),
+                              Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole)
+
+    def _edit_override(self, map_dict, text, dialog=None):
+        dialog = dialog or self.dialog
+        dialog._model.setData(self._item_for(map_dict, dialog).siblingAtColumn(3),
+                              text, Qt.ItemDataRole.EditRole)
+
+    def _display(self, map_dict, column, dialog=None):
+        dialog = dialog or self.dialog
+        return dialog._model.data(self._item_for(map_dict, dialog).siblingAtColumn(column),
+                                  Qt.ItemDataRole.DisplayRole)
+
+    def test_scan_populates_tree_with_mapsets_difficulties_and_skipped_count(self):
+        self._scan()
+        model = self.dialog._model
+        self.assertEqual(model.rowCount(), 3)
+        self.assertEqual(model.rowCount(model.index(0, 0)), 2)
+        self.assertIn("4 difficulties", self.dialog.scan_status.text())
+        self.assertIn("1 files skipped", self.dialog.scan_status.text())
+        self.assertFalse(self.dialog.import_button.isEnabled())
+        self.assertIn("No difficulties selected", self.dialog.summary_label.text())
+        # The community votes column stays empty until an explicit fetch.
+        self.assertEqual(self._display(MAP_A, 2), "")
+        self.assertEqual(self._display(MAP_A, 1), "mapper unrelated")
+
+    def test_realm_guid_groups_checks_and_counts_ignore_per_difficulty_metadata(self):
+        first = {**MAP_A, "source_type": "lazer", "source_root": "D:/osu", "folder": "D:/osu",
+                 "set_guid": "a" * 32, "set_id": -1}
+        second = {**MAP_B, "source_type": "lazer", "source_root": "D:/osu", "folder": "D:/osu",
+                  "set_guid": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", "set_id": -1,
+                  "title": "Guest title", "artist": "Guest artist", "creator": "Guest mapper"}
+        third = {**MAP_C, "source_type": "lazer", "source_root": "D:/osu", "folder": "D:/osu",
+                 "set_guid": "b" * 32, "set_id": -1}
+        dialog = self._make(initial_source_type="lazer", initial_source_path="D:/osu",
+                            scan_function=lambda kind, path, cancel: {"maps": [first, second, third]})
+        self._scan(dialog)
+        model = dialog._model
+        self.assertEqual(model.rowCount(), 2)
+        self.assertEqual(model.rowCount(model.index(0, 0)), 2)
+        model.setData(model.index(0, 0), Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole)
+        self.assertEqual(dialog.picker_result()["selected_checksums"], [MD5_A, MD5_B])
+        self.assertEqual(dialog.picker_result()["mapset_count"], 1)
+        self.assertIn("Selected 2 difficulties in 1 mapsets", dialog.summary_label.text())
+        dialog.select_visible_button.click()
+        self.assertEqual(dialog.picker_result()["mapset_count"], 2)
+        self.assertIn("Selected 3 difficulties in 2 mapsets", dialog.summary_label.text())
+
+    def test_realm_records_without_valid_guid_do_not_group_by_online_id(self):
+        first = {**MAP_A, "source_type": "lazer", "source_root": "D:/osu", "folder": "D:/osu",
+                 "set_guid": "", "set_id": 777}
+        second = {**MAP_B, "source_type": "lazer", "source_root": "D:/osu", "folder": "D:/osu",
+                  "set_guid": "", "set_id": 777}
+        dialog = self._make(initial_source_type="lazer", initial_source_path="D:/osu",
+                            scan_function=lambda kind, path, cancel: {"maps": [first, second]})
+        self._scan(dialog)
+        model = dialog._model
+        self.assertEqual(model.rowCount(), 2)
+        model.setData(model.index(0, 0), Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole)
+        self.assertEqual(dialog.picker_result()["selected_checksums"], [MD5_A])
+        self.assertEqual(dialog.picker_result()["mapset_count"], 1)
+
+    def test_realm_records_with_malformed_guid_do_not_group(self):
+        first = {**MAP_A, "source_type": "lazer", "source_root": "D:/osu", "folder": "D:/osu",
+                 "set_guid": "not-a-valid-realm-guid", "set_id": 777}
+        second = {**MAP_B, "source_type": "lazer", "source_root": "D:/osu", "folder": "D:/osu",
+                  "set_guid": "not-a-valid-realm-guid", "set_id": 777}
+        dialog = self._make(initial_source_type="lazer", initial_source_path="D:/osu",
+                            scan_function=lambda kind, path, cancel: {"maps": [first, second]})
+        self._scan(dialog)
+        self.assertEqual(dialog._model.rowCount(), 2)
+        dialog.select_visible_button.click()
+        self.assertEqual(dialog.picker_result()["mapset_count"], 2)
+
+    def test_stored_total_and_unknown_numbers_are_visible_in_tooltips(self):
+        known = {**MAP_A, "total_objects": 417, "bpm": None,
+                 "circles": None, "sliders": None, "spinners": None}
+        unknown = {**MAP_B, "total_objects": -1, "bpm": float("inf"),
+                   "circles": None, "sliders": None, "spinners": None}
+        dialog = self._make(scan_function=lambda kind, path, cancel: {"maps": [known, unknown]})
+        self._scan(dialog)
+        model = dialog._model
+        tooltip = model.data(self._item_for(known, dialog), Qt.ItemDataRole.ToolTipRole)
+        self.assertIn("417 objects", tooltip)
+        self.assertIn("BPM unknown", tooltip)
+        tooltip = model.data(self._item_for(unknown, dialog), Qt.ItemDataRole.ToolTipRole)
+        self.assertIn("unknown objects", tooltip)
+        self.assertIn("BPM unknown", tooltip)
+        self.assertNotIn("0 objects", tooltip)
+        self.assertNotIn("inf", tooltip)
+
+    def test_mapsets_start_collapsed_and_expansion_controls_work(self):
+        self._scan()
+        tree = self.dialog.results_tree
+        parent = self.dialog._proxy.index(0, 0)
+        self.assertFalse(tree.isExpanded(parent), "mapsets start collapsed after a scan")
+        self.dialog.expand_button.click()
+        self.assertTrue(tree.isExpanded(parent))
+        self.dialog.collapse_button.click()
+        self.assertFalse(tree.isExpanded(parent))
+
+    def test_search_filters_rows_and_select_visible_respects_visibility(self):
+        self._scan()
+        self.dialog.search_edit.setText("Insane")
+        self.assertTrue(self.dialog._flush_pending_query())
+        self.assertEqual(_visible_difficulties(self.dialog), {dataset_picker._map_key(MAP_A)})
+        self.dialog.select_visible_button.click()
+        self.assertIn("Selected 1 difficulties in 1 mapsets", self.dialog.summary_label.text())
+        self.assertTrue(self.dialog.import_button.isEnabled())
+        self.dialog.search_edit.setText("")
+        self.assertTrue(self.dialog._flush_pending_query())
+        self.assertIn(dataset_picker._map_key(MAP_B), _visible_difficulties(self.dialog))
+        # Filtering retained the hidden selection; MAP_B itself stays unchecked.
+        self.assertEqual(_check_state(self.dialog, MAP_B), Qt.CheckState.Unchecked)
+        self.assertEqual(_check_state(self.dialog, MAP_A), Qt.CheckState.Checked)
+        self.dialog.clear_button.click()
+        self.assertIn("No difficulties selected", self.dialog.summary_label.text())
+        self.assertFalse(self.dialog.import_button.isEnabled())
+
+    def test_mapset_checkbox_checks_all_difficulties(self):
+        self._scan()
+        model = self.dialog._model
+        parent = model.index(0, 0)
+        model.setData(parent, Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole)
+        self.assertIn("Selected 2 difficulties in 1 mapsets", self.dialog.summary_label.text())
+        model.setData(parent, Qt.CheckState.Unchecked, Qt.ItemDataRole.CheckStateRole)
+        self.assertIn("No difficulties selected", self.dialog.summary_label.text())
+
+    def test_collection_filter_add_deduplicates_and_reports_missing(self):
+        self._scan()
+        index = next(i for i in range(self.dialog.collection_combo.count())
+                     if "Favourites" in self.dialog.collection_combo.itemText(i))
+        self.dialog.collection_combo.setCurrentIndex(index)
+        self.assertTrue(self.dialog._flush_pending_query())
+        visible = _visible_difficulties(self.dialog)
+        self.assertIn(dataset_picker._map_key(MAP_A), visible)
+        self.assertIn(dataset_picker._map_key(MAP_C), visible)
+        self.assertNotIn(dataset_picker._map_key(MAP_B), visible)
+        self.assertNotIn(dataset_picker._map_key(MAP_NO_ID), visible)
+        self.assertIn("1 missing", self.dialog.collection_status.text())
+        self.dialog.add_collection_button.click()
+        self.assertIn("(2 newly selected)", self.dialog.collection_status.text())
+        self.assertIn("1 collection hashes missing", self.dialog.collection_status.text())
+        self.assertIn("Selected 2 difficulties in 2 mapsets", self.dialog.summary_label.text())
+        self.dialog.add_collection_button.click()
+        self.assertIn("(0 newly selected)", self.dialog.collection_status.text())
+        self.assertIn("Selected 2 difficulties", self.dialog.summary_label.text())
+        self.dialog.collection_combo.setCurrentIndex(0)
+        self.assertTrue(self.dialog._flush_pending_query())
+        self.assertIn(dataset_picker._map_key(MAP_B), _visible_difficulties(self.dialog))
+
+    def test_result_distinguishes_stable_paths_from_lazer_checksums(self):
+        self._scan()
+        self.dialog.select_visible_button.click()
+        clicked = []
+        self.dialog.accepted.connect(lambda: clicked.append(True))
+        self.assertEqual(self.dialog.kind_combo.currentData(), "stable")
+        self.dialog.import_button.click()
+        self.assertEqual(clicked, [True])
+        self.assertEqual(self.dialog.result(), QDialog.DialogCode.Accepted)
+        result = self.dialog.picker_result()
+        self.assertEqual(result["source_type"], "stable")
+        self.assertEqual(result["selected_paths"],
+                         [MAP_A["path"], MAP_B["path"], MAP_C["path"], MAP_NO_ID["path"]])
+        self.assertEqual(result["selected_checksums"], [MD5_A, MD5_B, MD5_C, MD5_D])
+        self.assertEqual(result["metadata_overrides"], {})
+        self.assertIsNone(result["tags_metadata"])
+        self.assertEqual(result["map_count"], 4)
+        self.assertEqual(result["mapset_count"], 3)
+        lazer_dialog = self._make(
+            initial_source_type="lazer", initial_source_path="D:/osu",
+            scan_function=lambda source_type, path, cancel: CATALOG)
+        self._scan(lazer_dialog)
+        lazer_dialog.select_visible_button.click()
+        lazer = lazer_dialog.picker_result()
+        # Lazer blob paths are hash-store internals: reported as not-specified
+        # (the import controller reads the lazer storage root directly) with
+        # the selection named by checksums instead.
+        self.assertEqual(lazer["source_type"], "lazer")
+        self.assertEqual(lazer["source_path"], "D:/osu")
+        self.assertIsNone(lazer["selected_paths"])
+        self.assertEqual(lazer["selected_checksums"], [MD5_A, MD5_B, MD5_C, MD5_D])
+
+    def test_result_stays_bound_to_scanned_source_when_controls_change(self):
+        self._scan()
+        self.dialog.select_visible_button.click()
+        self.assertTrue(self.dialog.import_button.isEnabled())
+
+        self.dialog.path_edit.setText("C:/other")
+        self.dialog.kind_combo.setCurrentIndex(self.dialog.kind_combo.findData("map_folder"))
+
+        self.assertFalse(self.dialog.import_button.isEnabled())
+        result = self.dialog.picker_result()
+        self.assertEqual(result["source_type"], "stable")
+        self.assertEqual(result["source_path"], "C:/lib")
+        self.assertEqual(result["selected_paths"],
+                         [MAP_A["path"], MAP_B["path"], MAP_C["path"], MAP_NO_ID["path"]])
+
+    def test_rescanning_different_root_does_not_transfer_selection_state(self):
+        catalogs = {
+            "C:/one": {"maps": [MAP_A]},
+            "C:/two": {"maps": [MAP_C]},
+        }
+        dialog = self._make(
+            scan_function=lambda source_type, path, cancel: catalogs[path])
+        dialog.path_edit.setText("C:/one")
+        self._scan(dialog)
+        self._check(MAP_A, dialog)
+        self._edit_override(MAP_A, "12", dialog)
+        self.assertEqual(dialog.picker_result()["selected_checksums"], [MD5_A])
+        self.assertEqual(dialog.picker_result()["metadata_overrides"][MD5_A],
+                         {"UserTagOverrides": [12]})
+
+        dialog.path_edit.setText("C:/two")
+        self._scan(dialog)
+
+        result = dialog.picker_result()
+        self.assertEqual(result["source_type"], "stable")
+        self.assertEqual(result["source_path"], "C:/two")
+        self.assertIsNone(result["selected_checksums"])
+        self.assertEqual(result["metadata_overrides"], {})
+        self.assertFalse(dialog.import_button.isEnabled())
+        self._check(MAP_C, dialog)
+        self.assertEqual(dialog.picker_result()["selected_checksums"], [MD5_C])
+
+    def test_connect_stores_keyring_credentials_and_fetches_tag_dictionary(self):
+        dialog = self._make(
+            scan_function=lambda source_type, path, cancel: CATALOG, client_factory=FakeClient)
+        results = self._connect(dialog)
+        self.assertEqual(results, [True])
+        self.assertEqual(self.store.get(CLIENT_ID_KEY), "12345")
+        self.assertEqual(self.store.get(CLIENT_SECRET_KEY), "s3cret-value")
+        self.assertIn("Connected", dialog.api_status.text())
+        self.assertIn("2 community tags", dialog.api_status.text())
+        self.assertEqual(dialog.client_secret_edit.text(), "")
+        for label in dialog.findChildren(type(dialog.api_status)):
+            self.assertNotIn("s3cret-value", label.text())
+
+    def test_connection_failure_surfaces_error_without_leaking_secret(self):
+        class BrokenClient:
+            def fetch_tags(self):
+                raise OsuApiError("osu! API request to /oauth/token failed with HTTP 401", status=401)
+
+        dialog = self._make(
+            scan_function=lambda source_type, path, cancel: CATALOG, client_factory=BrokenClient)
+        results = self._connect(dialog)
+        self.assertEqual(results, [False])
+        self.assertIn("HTTP 401", dialog.api_status.text())
+        self.assertNotIn("s3cret-value", dialog.api_status.text())
+        self.assertTrue(dialog.connect_button.isEnabled())
+
+    def test_client_id_and_secret_are_validated_before_any_store_access(self):
+        self.dialog.client_id_edit.setText("not-a-number")
+        self.dialog.client_secret_edit.setText("s3cret-value")
+        self.dialog.connect_button.click()
+        self.assertIn("numeric", self.dialog.api_status.text())
+        self.assertIsNone(self.store.get(CLIENT_ID_KEY))
+        self.dialog.client_id_edit.setText("12345")
+        self.dialog.client_secret_edit.setText("")
+        self.dialog.connect_button.click()
+        self.assertIn("client secret", self.dialog.api_status.text())
+        self.assertIsNone(self.store.get(CLIENT_ID_KEY))
+
+    def test_forget_credentials_clears_the_keyring_entries(self):
+        self.store.set(CLIENT_ID_KEY, "999")
+        self.store.set(CLIENT_SECRET_KEY, "s3cret-value")
+        self.dialog.client_id_edit.setText("999")
+        self.dialog.client_secret_edit.setText("s3cret-value")
+        self.dialog.forget_button.click()
+        self.assertIsNone(self.store.get(CLIENT_ID_KEY))
+        self.assertIsNone(self.store.get(CLIENT_SECRET_KEY))
+        self.assertEqual(self.dialog.client_id_edit.text(), "")
+        self.assertIn("removed from the OS keyring", self.dialog.api_status.text())
+
+    def test_fetch_community_tags_updates_votes_and_metadata_overrides(self):
+        dialog = self._make(
+            scan_function=lambda source_type, path, cancel: CATALOG, client_factory=FakeClient)
+        self._scan(dialog)
+        self.assertEqual(self._connect(dialog), [True], dialog.api_status.text())
+        self._check(MAP_A, dialog)
+        dialog.fetch_tags_button.click()
+        _wait(dialog.tags_fetched)
+        votes_text = self._display(MAP_A, 2, dialog)
+        self.assertIn("aim ×7", votes_text)
+        self.assertIn("speed ×2", votes_text)
+        # Votes for both difficulties of the fetched set are displayed, but only
+        # the selected difficulty contributes patches to the result.
+        self.assertIn("2 of 4 scanned difficulties matched", dialog.api_status.text())
+        result = dialog.picker_result()
+        self.assertEqual(result["metadata_overrides"][MD5_A],
+                         {"TopTagIds": [12, 34], "TopTagCounts": [7, 2]})
+        tags_metadata = result["tags_metadata"]
+        self.assertIsNotNone(tags_metadata)
+        self.assertEqual(tags_metadata["tag_names"], {"12": "aim", "34": "speed"})
+        beatmap = tags_metadata["beatmaps"][MD5_A]
+        self.assertEqual(beatmap["top_tag_ids"][0], {"tag_id": 12, "count": 7, "tag_name": "aim"})
+        self.assertEqual(beatmap["mapper_tags"], ["mapper", "unrelated"])
+        self.assertIsNone(beatmap["user_tag_overrides"])
+        self.assertEqual(tags_metadata["beatmaps"][MD5_A]["beatmap_id"], 1000)
+
+    def test_fetch_skips_selected_maps_without_online_ids(self):
+        self._scan()
+        self._check(MAP_NO_ID)
+        self.dialog.fetch_tags_button.click()  # synchronous early return, no signal
+        self.assertIn("no online beatmap IDs", self.dialog.api_status.text())
+        self.assertIsNone(self.dialog.picker_result()["tags_metadata"])
+
+    def test_manual_override_publishes_dictionary_without_fetching_votes(self):
+        dialog = self._make(
+            scan_function=lambda source_type, path, cancel: CATALOG, client_factory=FakeClient)
+        self._scan(dialog)
+        self.assertEqual(self._connect(dialog), [True], dialog.api_status.text())
+        self._check(MAP_NO_ID, dialog)
+        self._edit_override(MAP_NO_ID, "12", dialog)
+
+        result = dialog.picker_result()
+
+        self.assertEqual(result["metadata_overrides"][MD5_D], {"UserTagOverrides": [12]})
+        self.assertEqual(result["tags_metadata"]["tags"], [
+            {"id": 12, "name": "aim"}, {"id": 34, "name": "speed"},
+        ])
+        self.assertEqual(result["tags_metadata"]["beatmaps"][MD5_D]["user_tag_overrides"], [12])
+
+    def test_successful_empty_vote_refresh_clears_vote_columns(self):
+        class EmptyVotesClient(FakeClient):
+            def fetch_beatmapset(self, set_id, tag_dictionary=None, include_raw=False):
+                payload = super().fetch_beatmapset(
+                    set_id, tag_dictionary=tag_dictionary, include_raw=include_raw)
+                for beatmap in payload["beatmaps"]:
+                    beatmap["top_tag_ids"] = []
+                return payload
+
+        dialog = self._make(
+            scan_function=lambda source_type, path, cancel: CATALOG,
+            client_factory=EmptyVotesClient)
+        self._scan(dialog)
+        self.assertEqual(self._connect(dialog), [True], dialog.api_status.text())
+        self._check(MAP_A, dialog)
+        dialog.fetch_tags_button.click()
+        _wait(dialog.tags_fetched)
+
+        self.assertEqual(dialog.picker_result()["metadata_overrides"][MD5_A], {
+            "TopTagIds": [], "TopTagCounts": [],
+        })
+
+    def test_override_edits_validate_against_the_tag_dictionary(self):
+        dialog = self._make(
+            scan_function=lambda source_type, path, cancel: CATALOG, client_factory=FakeClient)
+        self._scan(dialog)
+        self.assertEqual(self._connect(dialog), [True], dialog.api_status.text())
+        key = dataset_picker._map_key(MAP_A)
+        overrides = dialog._model.state.overrides
+        self._check(MAP_A, dialog)
+
+        self._edit_override(MAP_A, "12, 34", dialog)
+        self.assertEqual(overrides[key], (12, 34))
+        self.assertEqual(self._display(MAP_A, 3, dialog), "12, 34")
+
+        self._edit_override(MAP_A, "abc", dialog)
+        self.assertEqual(self._display(MAP_A, 3, dialog), "12, 34")
+        self.assertIn("numeric", dialog.message_label.text())
+        self._edit_override(MAP_A, "12, x", dialog)
+        self.assertIn("numeric", dialog.message_label.text())
+        self._edit_override(MAP_A, "999", dialog)
+        self.assertEqual(self._display(MAP_A, 3, dialog), "12, 34")
+        self.assertIn("not in the tag dictionary", dialog.message_label.text())
+        self._edit_override(MAP_A, "0", dialog)
+        self.assertIn("positive", dialog.message_label.text())
+
+        self._edit_override(MAP_A, "-", dialog)
+        self.assertEqual(overrides[key], ())
+        self.assertEqual(self._display(MAP_A, 3, dialog), "-")
+        result = dialog.picker_result()
+        self.assertEqual(result["metadata_overrides"][MD5_A], {"UserTagOverrides": []})
+        self.assertEqual(result["tags_metadata"]["tags"][0]["name"], "aim")
+        self.assertEqual(result["tags_metadata"]["beatmaps"][MD5_A]["user_tag_overrides"], [])
+
+        self._edit_override(MAP_A, "", dialog)
+        self.assertIsNone(overrides[key])
+        self.assertEqual(dialog.picker_result()["metadata_overrides"][MD5_A],
+                         {"UserTagOverrides": None})
+
+        self._edit_override(MAP_A, "api", dialog)
+        self.assertIsNone(overrides[key])
+        self.assertEqual(dialog.picker_result()["metadata_overrides"][MD5_A],
+                         {"UserTagOverrides": None})
+
+    def test_shutdown_during_scan_cancels_and_reaps_the_worker_thread(self):
+        started = []
+
+        def slow_scan(source_type, path, cancel):
+            started.append(True)
+            for _ in range(400):
+                if cancel():
+                    return {"maps": [], "collections": [], "skipped": []}
+                time.sleep(0.01)
+            return CATALOG
+
+        dialog = self._make(scan_function=slow_scan)
+        dialog.path_edit.setText("C:/lib")
+        dialog.scan_button.click()
+        thread = dialog._scan_thread
+        self.assertIsNotNone(thread)
+        self.assertTrue(_spin_until(lambda: started))
+        dialog.shutdown()
+        self.assertTrue(thread.cancel_event.is_set())
+        self.assertIsNone(dialog._scan_thread)
+        self.assertTrue(_spin_until(
+            lambda: thread.isFinished() and len(dataset_picker._THREADS) == 0))
+
+    def test_shutdown_cancels_a_pending_search_and_its_worker(self):
+        started = []
+
+        def slow_search(_prepared, **kwargs):
+            started.append(True)
+            while not kwargs["cancel"]():
+                time.sleep(0.01)
+            return None
+
+        dialog = self._make(scan_function=lambda source_type, path, cancel: CATALOG)
+        self._scan(dialog)
+        with patch.object(dataset_picker, "match_picker_data", side_effect=slow_search):
+            dialog.search_edit.setText("Insane")
+            dialog._run_search()  # skip the debounce window
+            thread = dialog._search_thread
+            self.assertIsNotNone(thread)
+            self.assertTrue(_spin_until(lambda: started))
+            dialog.shutdown()
+        self.assertTrue(thread.cancel_event.is_set())
+        self.assertIsNone(dialog._search_thread)
+        self.assertTrue(_spin_until(lambda: thread.isFinished()))
+
+    def test_page_shutdown_cancels_a_live_picker_scan(self):
+        started = []
+
+        def slow_scan(source_type, path, cancel):
+            started.append(True)
+            while not cancel():
+                time.sleep(0.01)
+            return {"maps": [], "collections": [], "skipped": []}
+
+        page = TrainingPage()
+        try:
+            dialog = self._make(scan_function=slow_scan)
+            page._picker_dialog = dialog
+            dialog.path_edit.setText("C:/lib")
+            dialog.scan_button.click()
+            self.assertIsNotNone(dialog._scan_thread)
+            self.assertTrue(_spin_until(lambda: started))
+            page.shutdown()
+            self.assertTrue(dialog._shutting_down)
+            self.assertTrue(_spin_until(lambda: len(dataset_picker._THREADS) == 0))
+        finally:
+            page.shutdown()
+            page.deleteLater()
+            APP.processEvents()
+
+    def test_scan_function_failure_is_reported_without_aborting_the_dialog(self):
+        def broken_scan(source_type, path, cancel):
+            raise dataset_picker.LibraryError("Stable library root is not a directory: C:/missing")
+
+        dialog = self._make(scan_function=broken_scan)
+        dialog.path_edit.setText("C:/missing")
+        dialog.scan_button.click()
+        _wait(dialog.scan_finished)
+        self.assertIn("Library scan failed", dialog.scan_status.text())
+        self.assertIn("not a directory", dialog.scan_status.text())
+        self.assertTrue(dialog.scan_button.isEnabled())
+
+    def test_catalog_cache_reuses_lazer_catalog_and_refresh_bypasses_cache(self):
+        from desktop.training_library import CatalogCache
+
+        cache = CatalogCache()
+        calls = []
+
+        def fake_scan(source_type, path, cancel):
+            calls.append((source_type, path))
+            return {"maps": [MAP_A], "collections": [], "skipped": []}
+
+        with patch.object(dataset_picker.lazer_reader, "lazer_database_fingerprint", return_value=(1, 2, 100, 999)):
+            first = self._make(initial_source_type="lazer", initial_source_path="D:/lazer",
+                               scan_function=fake_scan, catalog_cache=cache)
+            self._scan(first)
+            self.assertEqual(len(calls), 1)
+
+            second = self._make(initial_source_type="lazer", initial_source_path="D:/lazer",
+                                scan_function=fake_scan, catalog_cache=cache)
+            second.scan_button.click()
+            self.assertEqual(len(calls), 1)
+            self.assertIn("cached catalog", second.scan_status.text().lower())
+            self.assertEqual(second._model.rowCount(), 1)
+
+            second.refresh_button.click()
+            _wait(second.scan_finished)
+            self.assertEqual(len(calls), 2)
+
+    def test_stale_api_vote_response_is_discarded_after_catalog_replacement(self):
+        gate = []
+
+        class SlowClient(FakeClient):
+            def fetch_beatmapset(self, set_id, tag_dictionary=None, include_raw=False):
+                while not gate:
+                    time.sleep(0.01)
+                return super().fetch_beatmapset(set_id, tag_dictionary=tag_dictionary, include_raw=include_raw)
+
+        dialog = self._make(
+            scan_function=lambda source_type, path, cancel: CATALOG,
+            client_factory=SlowClient,
+        )
+        self._scan(dialog)
+        self._check(MAP_A, dialog)
+        dialog.fetch_tags_button.click()
+        # Replace catalog while vote request is still in flight.
+        dialog.path_edit.setText("C:/other-lib")
+        self._scan(dialog)
+        gate.append(True)
+        self.assertTrue(_spin_until(lambda: dialog._api_thread is None))
+        self.assertEqual(dialog._model.state.votes, {})
+        self.assertIn("stale", dialog.api_status.text().lower())
+
+
+class PickerContractTests(unittest.TestCase):
+    """Result-payload, editing-restriction, and factory contracts of the dialog."""
+
+    def setUp(self):
+        self.store = InMemoryCredentialStore()
+        self._dialogs = []
+        self.dialog = self._make(scan_function=lambda source_type, path, cancel: CATALOG,
+                                 client_factory=FakeClient)
+
+    def tearDown(self):
+        for dialog in self._dialogs:
+            dialog.shutdown()
+            dialog.deleteLater()
+        APP.processEvents()
+
+    def _make(self, **kwargs):
+        kwargs.setdefault("credential_store", self.store)
+        dialog = DatasetPickerDialog(**kwargs)
+        self._dialogs.append(dialog)
+        return dialog
+
+    def _item_for(self, map_dict, dialog=None):
+        dialog = dialog or self.dialog
+        return dialog._model.index_for_key(dataset_picker._map_key(map_dict))
+
+    def _check(self, map_dict, dialog=None):
+        dialog = dialog or self.dialog
+        dialog._model.setData(self._item_for(map_dict, dialog),
+                              Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole)
+
+    def _edit_override(self, map_dict, text, dialog=None):
+        dialog = dialog or self.dialog
+        dialog._model.setData(self._item_for(map_dict, dialog).siblingAtColumn(3),
+                              text, Qt.ItemDataRole.EditRole)
+
+    def _display(self, map_dict, column, dialog=None):
+        dialog = dialog or self.dialog
+        return dialog._model.data(self._item_for(map_dict, dialog).siblingAtColumn(column),
+                                  Qt.ItemDataRole.DisplayRole)
+
+    def test_votes_and_overrides_match_the_importer_validators(self):
+        from desktop.training_datasets import _validate_metadata_overrides, _validate_tags_metadata
+
+        dialog = self.dialog
+        dialog.path_edit.setText("C:/lib")
+        dialog.scan_button.click()
+        _wait(dialog.scan_finished)
+        dialog.client_id_edit.setText("12345")
+        dialog.client_secret_edit.setText("s3cret-value")
+        _wait(dialog.connection_tested)
+        for map_dict in (MAP_A, MAP_B, MAP_C, MAP_NO_ID):
+            self._check(map_dict)
+        dialog.fetch_tags_button.click()
+        _wait(dialog.tags_fetched)
+
+        # B: explicit empty override. C: numeric override list. D (no online
+        # ids, no fetched votes): reset text to "api" — an explicit null reset.
+        self._edit_override(MAP_B, "-")
+        self._edit_override(MAP_C, "34, 12")
+        self._edit_override(MAP_NO_ID, "api")
+        result = dialog.picker_result()
+
+        overrides = result["metadata_overrides"]
+        self.assertEqual(overrides[MD5_A], {"TopTagIds": [12, 34], "TopTagCounts": [7, 2]})
+        # B's API response carried no votes: the raw vote columns are pinned
+        # empty (a successful empty refresh must clear stale values) while the
+        # explicit empty override rides alongside. Raw votes and the curated
+        # override are independent metadata columns; the tokenizer applies
+        # UserTagOverrides precedence over the pinned votes.
+        self.assertEqual(overrides[MD5_B],
+                         {"TopTagIds": [], "TopTagCounts": [], "UserTagOverrides": []})
+        self.assertEqual(overrides[MD5_C], {"UserTagOverrides": [34, 12]})
+        # D was explicitly reset with "api": the null override publishes even
+        # without online ids, because persisted metadata.parquet rows can hold
+        # a manual UserTagOverrides for this checksum from an earlier import,
+        # and only an explicit null patch (override patches always win) clears
+        # it back to API fallback. A never-edited difficulty (no override key,
+        # no votes) publishes nothing at all.
+        self.assertEqual(overrides[MD5_D], {"UserTagOverrides": None})
+        self.assertEqual(_validate_metadata_overrides(overrides), overrides)
+
+        tags_metadata = result["tags_metadata"]
+        self.assertIsNotNone(tags_metadata)
+        self.assertEqual(_validate_tags_metadata(tags_metadata), tags_metadata,
+                         "payload must match the importer's /api/v2/tags shape")
+        self.assertEqual([tag["name"] for tag in tags_metadata["tags"]], ["aim", "speed"])
+        self.assertEqual(tags_metadata["tag_names"], {"12": "aim", "34": "speed"})
+        beatmaps = tags_metadata["beatmaps"]
+        self.assertEqual(set(beatmaps), {MD5_A, MD5_B, MD5_C})
+        self.assertNotIn(MD5_D, beatmaps,
+                         "a null reset with no fetched votes claims no vote "
+                         "state, so tags.json gets no beatmap entry for it")
+        self.assertEqual(beatmaps[MD5_A]["top_tag_ids"][0],
+                         {"tag_id": 12, "count": 7, "tag_name": "aim"})
+        self.assertIsNone(beatmaps[MD5_A]["user_tag_overrides"])
+        self.assertEqual(beatmaps[MD5_B]["user_tag_overrides"], [])
+        self.assertEqual(beatmaps[MD5_C]["user_tag_overrides"], [34, 12])
+        self.assertEqual(beatmaps[MD5_A]["mapper_tags"], ["mapper", "unrelated"],
+                         "mapper tags stay separate from community votes")
+        self.assertNotIn("s3cret-value", str(result))
+
+        # An "api" reset on a voted difficulty keeps the pinned raw votes and
+        # publishes the explicit null override: raw vote columns and the
+        # curated override column stay independent, and the null clears any
+        # persisted local override from an earlier import.
+        self._edit_override(MAP_A, "api")
+        reset = dialog.picker_result()
+        self.assertEqual(reset["metadata_overrides"][MD5_A],
+                         {"TopTagIds": [12, 34], "TopTagCounts": [7, 2],
+                          "UserTagOverrides": None})
+        self.assertIsNone(reset["tags_metadata"]["beatmaps"][MD5_A]["user_tag_overrides"])
+
+    def test_manual_overrides_without_votes_still_publish_no_tags_metadata(self):
+        dialog = self.dialog
+        dialog.path_edit.setText("C:/lib")
+        dialog.scan_button.click()
+        _wait(dialog.scan_finished)
+        self._check(MAP_NO_ID)
+        self._edit_override(MAP_NO_ID, "7")  # no dictionary fetched yet: any positive id is accepted
+        result = dialog.picker_result()
+        self.assertEqual(result["metadata_overrides"][MD5_D], {"UserTagOverrides": [7]})
+        self.assertIsNone(result["tags_metadata"])
+
+    def test_default_client_factory_binds_the_dialog_credential_store(self):
+        dialog = self._make(scan_function=lambda source_type, path, cancel: CATALOG)
+        with patch.object(dataset_picker.osu_api, "OsuApiClient") as client_type:
+            client_type.return_value.fetch_tags.return_value = {"tags": [{"id": 1, "name": "x"}]}
+            results = []
+            dialog.connection_tested.connect(results.append)
+            dialog.client_id_edit.setText("12345")
+            dialog.client_secret_edit.setText("s3cret-value")
+            dialog.connect_button.click()
+            _wait(dialog.connection_tested)
+            client_type.assert_called_once_with(credential_store=self.store)
+            self.assertEqual(results, [True])
+        self.assertEqual(self.store.get(CLIENT_ID_KEY), "12345")
+        self.assertEqual(self.store.get(CLIENT_SECRET_KEY), "s3cret-value")
+
+    def test_row_editing_is_restricted_to_the_override_column(self):
+        dialog = self.dialog
+        dialog.path_edit.setText("C:/lib")
+        dialog.scan_button.click()
+        _wait(dialog.scan_finished)
+        tree = dialog.results_tree
+        delegate = tree.itemDelegate()
+        self.assertIsInstance(delegate, dataset_picker._OverrideColumnDelegate)
+        source = self._item_for(MAP_A)
+        index = dialog._proxy.mapFromSource(source)
+        self.assertTrue(index.isValid())
+        option = QStyleOptionViewItem()
+        for column in (0, 1, 2):
+            self.assertIsNone(delegate.createEditor(tree, option, index.siblingAtColumn(column)),
+                              f"column {column} must not be editable")
+        editor = delegate.createEditor(tree, option, index.siblingAtColumn(3))
+        self.assertIsNotNone(editor)
+        editor.deleteLater()
+
+        model = dialog._model
+        group = model.index(0, 0)
+        self.assertFalse(bool(model.flags(group) & Qt.ItemFlag.ItemIsEditable))
+        self.assertTrue(bool(model.flags(group) & Qt.ItemFlag.ItemIsUserCheckable))
+
+        self.assertFalse(model.setData(source.siblingAtColumn(1), "HACKED MAPPER TAGS"),
+                         "display columns reject edits")
+        self.assertEqual(model.data(source.siblingAtColumn(1)), "mapper unrelated")
+        self.assertFalse(model.setData(source.siblingAtColumn(2), "HACKED VOTES"))
+        self.assertEqual(model.data(source.siblingAtColumn(2)), "", "votes stay empty until fetched")
+
+    def test_real_training_library_catalog_shapes_normalize(self):
+        maps = (
+            LocalBeatmap.from_dict(MAP_A),
+            LocalBeatmap.from_dict(MAP_B),
+        )
+        catalog = LibraryCatalog(
+            maps=maps,
+            collections=(LocalCollection(name="Fav", hashes=(MD5_A.upper(), MISSING_HASH),
+                                         maps=(maps[0],), missing_hashes=(MISSING_HASH,)),),
+            skipped=(ScanSkipped("broken.osu", "no hit objects"),),
+        )
+        dialog = self._make(scan_function=lambda source_type, path, cancel: catalog)
+        dialog.path_edit.setText("C:/lib")
+        dialog.scan_button.click()
+        _wait(dialog.scan_finished)
+        self.assertEqual(len(dialog._model.prepared.records), 2)
+        self.assertEqual(dialog._collections[0]["map_keys"], [dataset_picker._map_key(MAP_A)])
+        self.assertEqual(dialog._collections[0]["missing_hashes"], [MISSING_HASH])
+        self.assertEqual(dialog._skipped[0]["reason"], "no hit objects")
+        self.assertEqual(self._display(MAP_A, 1, dialog), "mapper unrelated")
+
+    def test_secrets_never_reach_any_dialog_label_across_flows(self):
+        dialog = self.dialog
+        dialog.path_edit.setText("C:/lib")
+        dialog.scan_button.click()
+        _wait(dialog.scan_finished)
+        dialog.client_id_edit.setText("12345")
+        dialog.client_secret_edit.setText("s3cret-value")
+        _wait(dialog.connection_tested)
+        self._check(MAP_A)
+        dialog.fetch_tags_button.click()
+        _wait(dialog.tags_fetched)
+        dialog.import_button.click()
+        texts = " | ".join(label.text() for label in dialog.findChildren(type(dialog.api_status)))
+        self.assertNotIn("s3cret-value", texts)
+        self.assertNotIn("s3cret-value", dialog.summary_label.text())
+
+
+class TrainingPickerIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.page = TrainingPage()
+
+    def tearDown(self):
+        self.page.shutdown()
+        self.page.deleteLater()
+        APP.processEvents()
+
+    @staticmethod
+    def _result(**overrides):
+        result = {
+            "source_type": "map_folder",
+            "source_path": "C:/prepared",
+            "selected_paths": ["C:/prepared/set/insane.osu", "C:/prepared/set/easy.osu"],
+            "selected_checksums": [],
+            "metadata_overrides": {},
+            "tags_metadata": None,
+            "map_count": 2,
+            "mapset_count": 1,
+        }
+        result.update(overrides)
+        return result
+
+    def test_picker_result_feeds_the_import_request_without_forcing_the_yaml(self):
+        self.page._apply_picker_result(self._result())
+        self.assertEqual(self.page.source_type.currentData(), "map_folder")
+        self.assertEqual(self.page.source_path.text(), "C:/prepared")
+        self.assertIn("Picker: 2 maps in 1 mapsets", self.page.picker_status.text())
+        data = yaml.safe_load(self.page.settings()["config_yaml"]).get("data") or {}
+        self.assertNotIn("descriptor_source", data)
+        self.page.dataset_path.setText("D:/datasets/out")
+        with patch.object(self.page, "import_requested") as signal:
+            self.page._request_import()
+        signal.emit.assert_called_once()
+        request = signal.emit.call_args[0][0]
+        self.assertEqual(request["selected_paths"],
+                         ["C:/prepared/set/insane.osu", "C:/prepared/set/easy.osu"])
+        self.assertEqual(request["selected_checksums"], [])
+        self.assertEqual(request["metadata_overrides"], {})
+        self.assertNotIn("tags_metadata", request)
+        self.assertEqual(request["source_type"], "map_folder")
+
+    def test_metadata_overrides_and_tags_metadata_round_trip_into_the_request(self):
+        tags_metadata = {
+            "version": 1,
+            "tag_names": {"12": "aim"},
+            "beatmaps": {MD5_A: {
+                "beatmap_id": 1000, "beatmapset_id": 100,
+                "top_tag_ids": [{"tag_id": 12, "count": 7, "tag_name": "aim"}],
+                "user_tag_overrides": [34], "mapper_tags": ["mapper"],
+            }},
+        }
+        overrides = {MD5_A: {"TopTagIds": [12], "TopTagCounts": [7], "UserTagOverrides": [34]}}
+        self.page._apply_picker_result(self._result(
+            source_type="lazer", source_path="C:/osu-lazer", selected_paths=[],
+            selected_checksums=[MD5_A], metadata_overrides=overrides, tags_metadata=tags_metadata,
+        ))
+        self.assertEqual(self.page.source_type.currentData(), "lazer")
+        config = yaml.safe_load(self.page.settings()["config_yaml"])
+        self.assertEqual(config["data"]["descriptor_source"], "user_tags")
+        self.assertEqual(config["data"]["tags_metadata_path"], "${data.train_dataset_path}/tags.json")
+        self.assertIs(config["data"]["add_descriptors"], True)
+        with patch.object(self.page, "import_requested") as signal:
+            self.page._request_import()
+        request = signal.emit.call_args[0][0]
+        self.assertEqual(request["selected_checksums"], [MD5_A])
+        self.assertEqual(request["selected_paths"], [])
+        self.assertEqual(request["metadata_overrides"], overrides)
+        self.assertEqual(request["tags_metadata"], tags_metadata)
+
+    def test_yaml_patch_keeps_existing_comments_and_other_overrides(self):
+        original = "# my notes\nenable_lora: true\noptim: {batch_size: 4}  # batch\n"
+        self.page.config_editor.setPlainText(original)
+        self.page._apply_picker_result(
+            self._result(tags_metadata={"version": 1, "tag_names": {}, "beatmaps": {}}))
+        text = self.page.settings()["config_yaml"]
+        self.assertIn("# my notes", text)
+        self.assertIn("# batch", text)
+        config = yaml.safe_load(text)
+        self.assertEqual(config["optim"]["batch_size"], 4)
+        self.assertEqual(config["data"]["descriptor_source"], "user_tags")
+        self.assertIs(config["data"]["add_descriptors"], True)
+        self.assertEqual(config["data"]["tags_metadata_path"], "${data.train_dataset_path}/tags.json")
+
+    def test_use_whole_source_button_clears_picker_fields(self):
+        self.page._apply_picker_result(self._result())
+        self.page.clear_picker_button.click()
+        self.assertIn("Whole-source import", self.page.picker_status.text())
+        with patch.object(self.page, "import_requested") as signal:
+            self.page._request_import()
+        request = signal.emit.call_args[0][0]
+        self.assertNotIn("selected_paths", request)
+        self.assertNotIn("selected_checksums", request)
+        self.assertNotIn("metadata_overrides", request)
+
+    def test_non_dict_tags_metadata_does_not_patch_the_yaml(self):
+        with patch("desktop.training_page._edit_yaml_field") as edit:
+            self.page._apply_picker_result(self._result(tags_metadata="not a dict"))
+        edit.assert_not_called()
+        data = yaml.safe_load(self.page.settings()["config_yaml"]).get("data") or {}
+        self.assertNotIn("descriptor_source", data)
+
+    def test_choose_maps_dialog_defaults_from_the_page_source(self):
+        self.page.source_type.setCurrentIndex(self.page.source_type.findData("osz"))
+        fake = MagicMock()
+        fake.exec.return_value = QDialog.DialogCode.Rejected
+        with patch("desktop.dataset_picker.DatasetPickerDialog", return_value=fake) as dialog_class:
+            self.page._open_dataset_picker()
+        dialog_class.assert_called_once()
+        self.assertEqual(dialog_class.call_args.kwargs["initial_source_type"], "stable")
+        self.page.source_type.setCurrentIndex(self.page.source_type.findData("map_folder"))
+        self.page.source_path.setText("C:/prepared")
+        accepted = MagicMock()
+        accepted.exec.return_value = QDialog.DialogCode.Accepted
+        accepted.picker_result.return_value = self._result()
+        with patch("desktop.dataset_picker.DatasetPickerDialog", return_value=accepted) as dialog_class2:
+            self.page._open_dataset_picker()
+        self.assertEqual(dialog_class2.call_args.kwargs["initial_source_type"], "map_folder")
+        self.assertEqual(dialog_class2.call_args.kwargs["initial_source_path"], "C:/prepared")
+        self.assertIn("Picker: 2 maps", self.page.picker_status.text())
+
+    def test_open_picker_is_blocked_while_a_job_is_running(self):
+        self.page.import_job._thread = object()
+        try:
+            with patch("desktop.dataset_picker.DatasetPickerDialog") as dialog_class:
+                self.page._open_dataset_picker()
+            dialog_class.assert_not_called()
+            self.assertIn("Wait for the active job", self.page.validation_label.text())
+        finally:
+            self.page.import_job._thread = None
+
+
+if __name__ == "__main__":
+    unittest.main()

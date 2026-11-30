@@ -21,6 +21,7 @@ Usage:
 import argparse
 import datetime as dt
 import hashlib
+import math
 import re
 import shutil
 import sys
@@ -79,9 +80,65 @@ def parse_osu(path: Path) -> dict:
 
 def fnum(d, key, default):
     try:
-        return float(d[key])
-    except (KeyError, ValueError):
+        value = float(d[key])
+    except (KeyError, TypeError, ValueError):
         return default
+    return value if math.isfinite(value) else default
+
+
+def _check_finite_number(raw, label: str) -> None:
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite {label}: {raw!r}")
+
+
+def validate_osu_measurements(parsed: dict) -> None:
+    """Reject beatmaps whose present difficulty, timing, or hit-object numbers are non-finite."""
+    general = parsed.get("general") or {}
+    if "PreviewTime" in general:
+        _check_finite_number(general["PreviewTime"], "PreviewTime")
+    difficulty = parsed.get("difficulty") or {}
+    for key in ("HPDrainRate", "CircleSize", "OverallDifficulty", "ApproachRate",
+                "SliderMultiplier", "SliderTickRate"):
+        if key in difficulty:
+            _check_finite_number(difficulty[key], f"difficulty value for {key}")
+    for line in parsed.get("timing") or ():
+        parts = line.split(",")
+        if len(parts) < 2:
+            continue
+        _check_finite_number(parts[0], "timing offset")
+        _check_finite_number(parts[1], "timing beat length")
+        try:
+            beat_len = float(parts[1])
+            uninherited = (parts[6].strip() == "1") if len(parts) > 6 else beat_len > 0
+        except (IndexError, ValueError):
+            continue
+        if uninherited and beat_len > 0:
+            try:
+                bpm = 60000.0 / beat_len
+            except OverflowError as exc:
+                raise ValueError("overflowing BPM in timing point") from exc
+            if not math.isfinite(bpm):
+                raise ValueError("overflowing BPM in timing point")
+    for line in parsed.get("objects") or ():
+        parts = line.split(",")
+        if len(parts) < 4:
+            continue
+        _check_finite_number(parts[0], "hit object x")
+        _check_finite_number(parts[1], "hit object y")
+        _check_finite_number(parts[2], "hit object time")
+        try:
+            typ = int(parts[3])
+        except ValueError:
+            continue
+        if len(parts) > 5:
+            if typ & 8:
+                _check_finite_number(parts[5], "spinner end time")
+            elif typ & 128:
+                _check_finite_number(parts[5].split(":")[0], "hold note end time")
 
 
 def object_stats(objects):
@@ -123,8 +180,13 @@ def first_bpm(timing_lines):
             uninherited = (p[6].strip() == "1") if len(p) > 6 else beat_len > 0
         except (IndexError, ValueError):
             continue
-        if uninherited and beat_len > 0:
-            return round(60000.0 / beat_len, 3)
+        if uninherited and math.isfinite(beat_len) and beat_len > 0:
+            try:
+                bpm = 60000.0 / beat_len
+                if math.isfinite(bpm):
+                    return round(bpm, 3)
+            except OverflowError:
+                continue
     return 0.0
 
 
@@ -177,6 +239,14 @@ def find_audio(folder: Path, wanted: str):
     return files[0] if len(files) == 1 else None
 
 
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 class IdAllocator:
     def __init__(self, start, used):
         self.next, self.used = start, set(used)
@@ -214,13 +284,31 @@ def main():
     existing = pd.read_parquet(meta_path) if meta_path.exists() else None
     done = set()
     folder_to_set = {}
+    folder_identities = {}
     used_set_ids, used_map_ids = set(), set()
     if existing is not None:
+        if {"BeatmapSetId", "Id"} <= set(existing.columns):
+            set_values, map_values = existing["BeatmapSetId"], existing["Id"]
+        elif isinstance(existing.index, pd.MultiIndex) and existing.index.nlevels >= 2:
+            # Legacy Mapperator metadata keeps IDs in its first two index levels.
+            set_values = existing.index.get_level_values(0)
+            map_values = existing.index.get_level_values(1)
+            existing = existing.copy()
+            existing["BeatmapSetId"] = set_values
+            existing["Id"] = map_values
+        else:
+            raise ValueError("Existing metadata.parquet lacks BeatmapSetId/Id columns; cannot append")
         done = set(zip(existing["BeatmapSetFolder"], existing["BeatmapFile"]))
-        folder_to_set = {f: i for i, f in zip(existing.index.get_level_values(0),
-                                              existing["BeatmapSetFolder"])}
-        used_set_ids = set(existing.index.get_level_values(0))
-        used_map_ids = set(existing.index.get_level_values(1))
+        folder_to_set = dict(zip(existing["BeatmapSetFolder"], set_values))
+        for name, group in existing.groupby("BeatmapSetFolder", sort=False):
+            row0 = group.iloc[0]
+            audio_file = out_data / str(name) / str(row0["AudioFile"])
+            if audio_file.is_file():
+                folder_identities[str(name)] = ("audio", _file_sha256(audio_file))
+            else:
+                folder_identities[str(name)] = ("set", int(row0["BeatmapSetId"]))
+        used_set_ids = set(set_values)
+        used_map_ids = set(map_values)
         print(f"Appending to existing dataset ({len(existing)} maps).")
 
     set_ids = IdAllocator(args.id_start, used_set_ids)
@@ -236,30 +324,58 @@ def main():
     for osu in sorted(args.input.rglob("*.osu")):
         by_folder.setdefault(osu.parent, []).append(osu)
 
-    rows, used_out_names = [], {}
+    rows = []
     for folder, osu_files in by_folder.items():
-        parsed = {f: parse_osu(f) for f in osu_files}
+        parsed = {}
+        usable_audio = None
+        for f in osu_files:
+            try:
+                p = parse_osu(f)
+                validate_osu_measurements(p)
+            except (OSError, ValueError, OverflowError) as exc:
+                print(f"  ! skipping {f.name}: {exc}", file=sys.stderr)
+                continue
+            parsed[f] = p
+            if usable_audio is None:
+                usable_audio = find_audio(folder, p["general"].get("AudioFilename", ""))
+        if not parsed:
+            continue
 
-        out_name = safe_name(folder.name)
+        real_set = []
+        for p in parsed.values():
+            try:
+                val = int(p["metadata"].get("BeatmapSetID", -1) or -1)
+                if val > 0:
+                    real_set.append(val)
+            except (TypeError, ValueError):
+                pass
+        m = re.match(r"(\d+)\s", folder.name)
+        preferred = Counter(real_set).most_common(1)[0][0] if real_set else (int(m.group(1)) if m else None)
+        audio_hash = _file_sha256(usable_audio) if usable_audio is not None and usable_audio.is_file() else None
+        identity = ("audio", audio_hash) if audio_hash else ("folder", str(folder.resolve()))
+
+        base_name = safe_name(folder.name)
+        names_ci = {name.casefold(): name for name in folder_to_set}
+        out_name = names_ci.get(base_name.casefold(), base_name)
+        if out_name in folder_to_set and folder_identities.get(out_name) != identity:
+            suffix = (f"{preferred}-{audio_hash[:12]}" if preferred and audio_hash
+                      else (audio_hash[:12] if audio_hash else hashlib.sha256(str(folder.resolve()).encode()).hexdigest()[:12]))
+            candidate = f"{base_name} [{suffix}]"
+            out_name = names_ci.get(candidate.casefold(), candidate)
+            counter = 2
+            while out_name in folder_to_set and folder_identities.get(out_name) != identity:
+                candidate = f"{base_name} [{suffix}-{counter}]"
+                out_name = names_ci.get(candidate.casefold(), candidate)
+                counter += 1
         if out_name in folder_to_set:
-            set_id = folder_to_set[out_name]  # already in dataset: keep its id
+            set_id = folder_to_set[out_name]
         else:
-            # set id: real BeatmapSetID > leading number of folder name > synthetic
-            real_set = [int(p["metadata"].get("BeatmapSetID", -1) or -1) for p in parsed.values()]
-            real_set = [x for x in real_set if x > 0]
-            m = re.match(r"(\d+)\s", folder.name)
-            if real_set:
-                preferred = Counter(real_set).most_common(1)[0][0]  # most common BeatmapSetID in folder
-            else:
-                preferred = int(m.group(1)) if m else None
             set_id = set_ids.take(preferred)
             if preferred and set_id != preferred:
                 print(f"  ! BeatmapSetID {preferred} already used, assigned {set_id} to '{folder.name}'",
                       file=sys.stderr)
-            if used_out_names.get(out_name, set_id) != set_id:
-                out_name = f"{out_name} [{set_id}]"
             folder_to_set[out_name] = set_id
-        used_out_names[out_name] = set_id
+            folder_identities[out_name] = identity
 
         audio_cache = {}
         n_added = 0
@@ -297,6 +413,20 @@ def main():
                 print(f"  ! BeatmapID {real_id} duplicated, assigned {beatmap_id} to {osu_path.name}",
                       file=sys.stderr)
 
+            if not args.no_copy:
+                dest = out_data / out_name
+                dest.mkdir(parents=True, exist_ok=True)
+                osu_dest = dest / osu_path.name
+                if osu_dest.exists() and _file_sha256(osu_dest) != _file_sha256(osu_path):
+                    raise ValueError(f"Refusing to overwrite different beatmap file: {osu_dest}")
+                if not osu_dest.exists():
+                    shutil.copy2(osu_path, osu_dest)
+                audio_dest = dest / audio.name
+                if audio_dest.exists() and _file_sha256(audio_dest) != _file_sha256(audio):
+                    raise ValueError(f"Refusing to overwrite different audio file: {audio_dest}")
+                if not audio_dest.exists():
+                    shutil.copy2(audio, audio_dest)
+
             rows.append({
                 "BeatmapSetId": set_id, "Id": beatmap_id,
                 "Artist": artist, "ArtistUnicode": md.get("ArtistUnicode", artist),
@@ -329,14 +459,8 @@ def main():
                 "AudioFile": audio.name, "BeatmapSetFolder": out_name,
                 "BeatmapFile": osu_path.name,
             })
+            done.add((out_name, osu_path.name))
             n_added += 1
-
-            if not args.no_copy:
-                dest = out_data / out_name
-                dest.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(osu_path, dest / osu_path.name)
-                if not (dest / audio.name).exists():
-                    shutil.copy2(audio, dest / audio.name)
         print(f"[{set_id}] {folder.name}: {n_added} map(s)")
 
     if not rows:
@@ -344,6 +468,10 @@ def main():
         return
 
     new_df = pd.DataFrame(rows)
+    if existing is not None:
+        for column in ("TopTagIds", "TopTagCounts"):
+            if column in existing.columns:
+                new_df[column] = [[] for _ in rows]
     full = pd.concat([existing, new_df], ignore_index=True) if existing is not None else new_df
     for c in ["BeatmapSetLastUpdated", "RankedDate", "SubmittedDate", "LastUpdated"]:
         if c in full.columns:

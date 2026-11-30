@@ -29,6 +29,7 @@ class InferenceJob(QObject):
     stage = pyqtSignal(str)
     finished = pyqtSignal(str, str)
     model_unloaded = pyqtSignal()
+    activity_changed = pyqtSignal()
 
     def __init__(self, parent=None, idle_timeout_ms=MODEL_IDLE_TIMEOUT_MS):
         super().__init__(parent)
@@ -44,17 +45,34 @@ class InferenceJob(QObject):
         self._resident = False
         self._unloading = False
         self._pending_command = None
+        self._tree_killers = {}
         self._idle_timeout_ms = int(idle_timeout_ms)
         self._kill_timer = QTimer(self)
         self._kill_timer.setSingleShot(True)
-        self._kill_timer.timeout.connect(self._kill)
         self._idle_timer = QTimer(self)
         self._idle_timer.setSingleShot(True)
-        self._idle_timer.timeout.connect(self.unload_model)
 
     @property
     def running(self):
         return not self._done
+
+    @property
+    def unloading(self):
+        return self._unloading
+
+    def _arm_timer(self, name, timeout_ms, process, callback):
+        previous = getattr(self, name)
+        previous.stop()
+        previous.deleteLater()
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        setattr(self, name, timer)
+        timer.timeout.connect(
+            lambda: callback(process)
+            if process is self.process and timer is getattr(self, name)
+            else None
+        )
+        timer.start(timeout_ms)
 
     def _command(self, request_path):
         # A pythonw launcher still needs a console Python for the worker's streams.
@@ -63,21 +81,46 @@ class InferenceJob(QObject):
             executable = executable.with_name("python.exe")
         return str(executable), ["-u", "-m", "desktop.worker", "--serve"]
 
-    def _send_command(self, payload):
-        if self.process is not None and self.process.state() == QProcess.ProcessState.Running:
+    def _send_command(self, payload, process=None):
+        process = self.process if process is None else process
+        if process is self.process and process is not None and process.state() == QProcess.ProcessState.Running:
             data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-            self.process.write(data)
+            process.write(data)
 
-    def _flush_pending_command(self):
+    def _flush_pending_command(self, process):
+        if process is not self.process:
+            return
         if self._pending_command is not None:
             command = self._pending_command
             self._pending_command = None
-            self._send_command(command)
+            self._send_command(command, process)
 
     def start(self, model, overrides):
         if self.running:
             raise RuntimeError("Generation is already running.")
         self._idle_timer.stop()
+        self._kill_timer.stop()
+        can_reuse = (
+            self._resident
+            and not self._unloading
+            and self.process is not None
+            and self.process.state() == QProcess.ProcessState.Running
+        )
+        if not can_reuse and self.process is not None:
+            process = self.process
+            if process.state() != QProcess.ProcessState.NotRunning:
+                self._terminate(force=True, process=process)
+                if not process.waitForFinished(3000) and process is self.process and process.state() != QProcess.ProcessState.NotRunning:
+                    process.kill()
+                    process.waitForFinished(1000)
+                if process is self.process and process.state() != QProcess.ProcessState.NotRunning:
+                    self._arm_timer("_kill_timer", 3000, process, self._kill)
+                    raise RuntimeError("The previous inference worker did not stop.")
+            if process is self.process:
+                self._on_finished(0, QProcess.ExitStatus.NormalExit, process)
+            # A terminal-signal subscriber may have started another operation.
+            if self.process is not None or self.running:
+                raise RuntimeError("Another generation started while stopping the previous worker.")
         self.result_path = None
         self._cancelled = False
         self._buffer = ""
@@ -91,23 +134,13 @@ class InferenceJob(QObject):
             request_path = Path(self._request.name) / "request.json"
             request_path.write_text(json.dumps({"model": model, "overrides": overrides}, ensure_ascii=False), encoding="utf-8")
 
-            can_reuse = (
-                self._resident
-                and not self._unloading
-                and self.process is not None
-                and self.process.state() == QProcess.ProcessState.Running
-            )
             if can_reuse:
                 self._done = False
                 self.stage.emit("Starting generation")
                 self._send_command({"cmd": "run", "request_path": str(request_path)})
+                self.activity_changed.emit()
                 return
 
-            if self.process is not None:
-                if self.process.state() != QProcess.ProcessState.NotRunning:
-                    self._terminate(force=True)
-                    self.process.waitForFinished(3000)
-                self._cleanup_process()
             self._unloading = False
 
             process = QProcess(self)
@@ -121,55 +154,64 @@ class InferenceJob(QObject):
             environment.insert("TOKENIZERS_PARALLELISM", "false")
             # The worker does not create a Qt application or inherit offscreen settings.
             process.setProcessEnvironment(environment)
-            process.readyReadStandardOutput.connect(self._read_output)
-            process.finished.connect(self._on_finished)
-            process.errorOccurred.connect(self._on_error)
+            process.readyReadStandardOutput.connect(lambda: self._read_output(process))
+            process.finished.connect(lambda code, status: self._on_finished(code, status, process))
+            process.errorOccurred.connect(lambda error: self._on_error(error, process))
             program, arguments = self._command(request_path)
             self._resident = "--serve" in arguments
             self._done = False
             if self._resident:
                 self._pending_command = {"cmd": "run", "request_path": str(request_path)}
-                process.started.connect(self._flush_pending_command)
+                process.started.connect(lambda: self._flush_pending_command(process))
             else:
                 self._pending_command = None
             self.stage.emit("Loading model")
             process.start(program, arguments)
+            self.activity_changed.emit()
         except Exception:
             self._done = True
             self._cleanup_run()
-            if not self._resident or self.process is None or self.process.state() == QProcess.ProcessState.NotRunning:
+            if self.process is None or self.process.state() == QProcess.ProcessState.NotRunning:
+                self._resident = False
                 self._cleanup_process()
+            elif self._resident and self.process.state() == QProcess.ProcessState.Running and self._idle_timeout_ms > 0:
+                self._arm_timer("_idle_timer", self._idle_timeout_ms, self.process, lambda _: self.unload_model())
+            self.activity_changed.emit()
             raise
 
     def unload_model(self):
         """Ask an idle resident worker to unload its cached model and exit."""
-        if self.running:
+        if self.running or self._unloading:
             return
         self._idle_timer.stop()
         process = self.process
         if process is None:
             return
         if process.state() == QProcess.ProcessState.NotRunning:
-            self._resident = False
-            self._unloading = False
-            self._cleanup_process()
+            self._on_finished(0, QProcess.ExitStatus.NormalExit, process)
             return
         self._unloading = True
-        self._send_command({"cmd": "quit"})
-        process.closeWriteChannel()
-        self._kill_timer.start(3000)
+        self._arm_timer("_kill_timer", 3000, process, self._kill)
+        self.activity_changed.emit()
+        if process is self.process and self._unloading:
+            self._send_command({"cmd": "quit"}, process)
+            process.closeWriteChannel()
 
-    def _read_output(self):
-        if self.process is not None:
-            raw = bytes(self.process.readAllStandardOutput())
+    def _read_output(self, process):
+        if process is self.process and self._decoder is not None:
+            raw = bytes(process.readAllStandardOutput())
             self._consume(self._decoder.decode(raw))
 
     def _consume(self, text):
+        process, decoder = self.process, self._decoder
         self._buffer += ANSI_ESCAPE.sub("", text)
         lines = re.split(r"[\r\n]", self._buffer)
         self._buffer = lines.pop()
         for line in lines:
             self._line(line)
+            # finished/output subscribers can synchronously start another run.
+            if process is not self.process or decoder is not self._decoder:
+                return
         # Some libraries emit long diagnostic records without a newline.
         if len(self._buffer) > 32768:
             self._line(self._buffer)
@@ -191,6 +233,8 @@ class InferenceJob(QObject):
                 self.output.emit(line)
             return
         if line.startswith(DONE_PREFIX):
+            if self._cancelled:
+                return  # Cancellation remains busy until the worker is reaped.
             try:
                 done = json.loads(line[len(DONE_PREFIX):])
                 status = done.get("status", "failed")
@@ -229,41 +273,83 @@ class InferenceJob(QObject):
         self._idle_timer.stop()
         self._cancelled = True
         self.stage.emit("Stopping generation…")
-        self._terminate(force=False)
-        self._kill_timer.start(3000)
-
-    def _terminate(self, force=False):
         process = self.process
-        if process is None or process.state() == QProcess.ProcessState.NotRunning:
+        if process is not None:
+            self._arm_timer("_kill_timer", 3000, process, self._kill)
+            self._terminate(force=False, process=process)
+
+    def _terminate(self, force=False, process=None):
+        process = self.process if process is None else process
+        if process is not self.process or process is None or process.state() == QProcess.ProcessState.NotRunning:
             return
-        if os.name != "nt":
+        pid = int(process.processId())
+        if os.name == "nt":
+            if not pid:
+                process.kill()
+                return
+            existing = self._tree_killers.get(process)
+            if existing is not None:
+                if force:
+                    existing.kill()
+                    process.kill()
+                return
+            # Console Python ignores WM_CLOSE. Kill its whole tree immediately,
+            # using a separate QProcess so taskkill never blocks the UI thread.
+            control = QProcess(self)
+            self._tree_killers[process] = control
+
+            def done(code=1, _status=None):
+                if self._tree_killers.get(process) is not control:
+                    return
+                del self._tree_killers[process]
+                control.deleteLater()
+                if code != 0 and process is self.process and process.state() != QProcess.ProcessState.NotRunning:
+                    process.kill()
+
+            control.finished.connect(done)
+            control.errorOccurred.connect(
+                lambda error: done() if error == QProcess.ProcessError.FailedToStart else None
+            )
+            control.start("taskkill", ["/PID", str(pid), "/T", "/F"])
+            return
+        if pid:
             try:
                 # The worker creates its own session before importing the model stack.
-                os.killpg(int(process.processId()), signal.SIGKILL if force else signal.SIGTERM)
+                os.killpg(pid, signal.SIGKILL if force else signal.SIGTERM)
                 return
-            except (ProcessLookupError, PermissionError):
+            except OSError:
                 pass
         if force:
             process.kill()
         else:
             process.terminate()
 
-    def _kill(self):
-        if self.running or self._unloading:
-            self._terminate(force=True)
+    def _kill(self, process):
+        if process is self.process and (self.running or self._unloading):
+            self._terminate(force=True, process=process)
 
-    def _on_error(self, error):
+    def _on_error(self, error, process):
+        if process is not self.process:
+            return
         if error == QProcess.ProcessError.FailedToStart and not self._done:
-            self.output.emit(f"Could not start Python: {self.process.errorString()}")
-            self._finish("failed", self.process.errorString())
+            message = process.errorString()
+            self.output.emit(f"Could not start Python: {message}")
+            if process is self.process:
+                self._finish("failed", message)
 
-    def _on_finished(self, exit_code, exit_status):
-        self._read_output()
+    def _on_finished(self, exit_code, exit_status, process):
+        if process is not self.process:
+            return
+        self._read_output(process)
+        if process is not self.process:
+            return
         if self._decoder is not None:
             self._consume(self._decoder.decode(b"", final=True))
         if self._buffer:
-            self._line(self._buffer)
-            self._buffer = ""
+            line, self._buffer = self._buffer, ""
+            self._line(line)
+        if process is not self.process:
+            return
         if not self._done:
             if self._cancelled:
                 self._finish("cancelled", "Generation cancelled.")
@@ -280,6 +366,7 @@ class InferenceJob(QObject):
         self._cleanup_process()
         if was_resident:
             self.model_unloaded.emit()
+        self.activity_changed.emit()
 
     def _finish(self, status, message, keep_process=False):
         if self._done:
@@ -295,11 +382,13 @@ class InferenceJob(QObject):
             and self.process.state() == QProcess.ProcessState.Running
         ):
             if self._idle_timeout_ms > 0:
-                self._idle_timer.start(self._idle_timeout_ms)
+                self._arm_timer("_idle_timer", self._idle_timeout_ms, self.process, lambda _: self.unload_model())
         else:
+            self._unloading = False
             self._resident = False
             self._cleanup_process()
         self.finished.emit(status, message)
+        self.activity_changed.emit()
 
     def _cleanup_run(self):
         if self._log:
@@ -310,9 +399,14 @@ class InferenceJob(QObject):
             self._request = None
 
     def _cleanup_process(self):
-        if self.process:
+        if self.process is not None:
+            if self.process.state() != QProcess.ProcessState.NotRunning:
+                return
             self.process.deleteLater()
             self.process = None
+        self._pending_command = None
+        self._decoder = None
+        self._buffer = ""
 
     def shutdown(self):
         """Reap the worker before Qt tears down its process object."""
@@ -320,18 +414,36 @@ class InferenceJob(QObject):
         self._kill_timer.stop()
         process = self.process
         if process is not None and process.state() != QProcess.ProcessState.NotRunning:
+            if os.name == "nt":
+                control = self._tree_killers.get(process)
+                if control is not None:
+                    control.waitForFinished(3000)
             if self.running:
                 self._cancelled = True
-                self._terminate(force=True)
+                self._terminate(force=True, process=process)
                 process.waitForFinished(5000)
             else:
-                self._unloading = True
-                self._send_command({"cmd": "quit"})
-                process.closeWriteChannel()
+                self.unload_model()
                 if not process.waitForFinished(1500):
-                    self._terminate(force=True)
+                    self._terminate(force=True, process=process)
                     process.waitForFinished(3500)
-        self._unloading = False
-        self._resident = False
-        self._cleanup_run()
-        self._cleanup_process()
+        # Tree-kill helpers can outlive the root Python process while killing its
+        # descendants. Join them too rather than destroying running QProcesses.
+        for control in list(self._tree_killers.values()):
+            if control.state() != QProcess.ProcessState.NotRunning and not control.waitForFinished(3000):
+                control.kill()
+                control.waitForFinished(1000)
+        if process is not None and process is self.process:
+            if process.state() != QProcess.ProcessState.NotRunning:
+                process.kill()
+                process.waitForFinished(2000)
+            if process is self.process and process.state() != QProcess.ProcessState.NotRunning:
+                self._arm_timer("_kill_timer", 3000, process, self._kill)
+                return
+            self._on_finished(0, QProcess.ExitStatus.NormalExit, process)
+        elif self.process is None:
+            self._done = True
+            self._unloading = False
+            self._resident = False
+            self._cleanup_run()
+            self._cleanup_process()

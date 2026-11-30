@@ -29,7 +29,7 @@ DEFAULTS = {
     "hitsounded": True, "export_osz": False, "super_timing": False,
     "add_to_beatmap": False, "overwrite_reference_beatmap": False,
     "precision": "fp32", "device": "auto", "descriptors": [],
-    "fast_decoder_loop": False, "super_timing_fast_loop": False,
+    "fast_decoder_loop": None, "super_timing_fast_loop": None,
     "negative_descriptors": [], "in_context": [], "output_type": None,
 }
 
@@ -49,8 +49,8 @@ _NUMBERS = {
 _TEXT = ("title", "title_unicode", "artist", "artist_unicode", "creator", "version", "source", "tags")
 _BOOLEANS = ("hitsounded", "export_osz", "super_timing", "add_to_beatmap",
              "overwrite_reference_beatmap", "fast_decoder_loop", "super_timing_fast_loop")
-_CONTEXTS = {"TIMING", "KIAI", "MAP", "GD", "NO_HS"}
-_ENUM_NAMES = _CONTEXTS | {"NONE", "SV"}
+_CONTEXTS = {"TIMING", "KIAI", "GD", "NO_HS"}
+_ENUM_NAMES = _CONTEXTS | {"NONE", "SV", "MAP"}
 
 
 def _bool(value, key):
@@ -80,7 +80,8 @@ def load_settings(data: dict) -> dict:
         result["precision"] = "bf16" if _bool(source["enable_bf16"], "enable_bf16") else "fp32"
     if "in_context" not in source and "in_context_options" in source:
         value = source["in_context_options"]
-        result["in_context"] = deepcopy(value if isinstance(value, list) else [value])
+        # The Web UI uses false to mean that no reference context is selected.
+        result["in_context"] = [] if value is False else deepcopy(value if isinstance(value, list) else [value])
     if "settings" in data:
         descriptors = data.get("descriptors")
         if descriptors is not None:
@@ -90,6 +91,9 @@ def load_settings(data: dict) -> dict:
             result["negative_descriptors"] = deepcopy(descriptors.get("negative", []))
         if "inContextOptions" in data:
             result["in_context"] = deepcopy(data["inContextOptions"])
+    for key in ("descriptors", "negative_descriptors", "in_context", "output_type"):
+        if key != "output_type" or result[key] is not None:
+            result[key] = _list(result[key], key)
     return result
 
 
@@ -145,6 +149,41 @@ def _path(value, key):
     return (path if path.is_absolute() else ROOT / path).resolve()
 
 
+def normalize_lora_path(value, *, check_paths=True, base=None):
+    """Resolve an adapter folder/weights file or preserve a Hugging Face repo ID.
+
+    Desktop paths resolve from ROOT; inference may supply its working directory.
+    Weights files use their parent folder so PEFT also reads adapter metadata.
+    """
+    text = _text(value, "lora_path")
+    if text is None:
+        return None
+    if "\x00" in text:
+        raise ValueError("lora_path contains a null character")
+    path = Path(text).expanduser()
+    path = (path if path.is_absolute() else Path(base or ROOT) / path).resolve()
+    if not path.exists():
+        if (re.fullmatch(r"\b[A-Za-z0-9._-]+\b/\b[A-Za-z0-9._-]{1,96}\b", text)
+                and "--" not in text and ".." not in text
+                and not text.lower().endswith((".git", ".safetensors", ".bin"))):
+            return text
+        if check_paths:
+            raise ValueError("lora_path must be an existing adapter folder, weights file, or Hugging Face owner/repo ID")
+    if path.is_file():
+        if path.suffix.lower() not in {".safetensors", ".bin"}:
+            raise ValueError("lora_path weights file must have .safetensors or .bin extension")
+        path = path.parent
+    if check_paths:
+        config_path = path / "adapter_config.json"
+        try:
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise ValueError("lora_path adapter folder must contain a valid adapter_config.json") from None
+        if not isinstance(config, dict):
+            raise ValueError("lora_path adapter_config.json must contain an object")
+    return str(path)
+
+
 def _list(value, key):
     if value is None:
         return []
@@ -185,7 +224,13 @@ def read_reference(path) -> dict:
                 key, value = line.split(":", 1)
                 sections.setdefault(section, {})[key.strip()] = value.strip()
     general = sections.get("General", {})
-    result = {"beatmap_path": str(path), "output_path": str(path.parent), "audio_path": None}
+    result = {
+        "beatmap_path": str(path), "audio_path": "", "gamemode": 0,
+        "preview_time": "", "keycount": "",
+        **{key: "" for key in _TEXT},
+        **{key: "" for key in ("hp_drain_rate", "circle_size", "overall_difficulty",
+                               "approach_rate", "slider_multiplier", "slider_tick_rate")},
+    }
     if general.get("AudioFilename"):
         result["audio_path"] = _reference_audio(path.parent, general["AudioFilename"])
     metadata = sections.get("Metadata", {})
@@ -208,11 +253,16 @@ def read_reference(path) -> dict:
         for source, (target, kind) in mapping.items():
             if source in values:
                 try:
-                    result[target] = _number(values[source], target, kind, None, None)
+                    number = _number(values[source], target, kind, None, None)
+                    if number is not None:
+                        result[target] = number
                 except ValueError:
                     pass  # Malformed optional metadata should not prevent path discovery.
-    if result.get("gamemode") == 3 and "circle_size" in result:
-        result["keycount"] = result["circle_size"]
+    if result["gamemode"] == 3 and result["circle_size"] != "":
+        try:
+            result["keycount"] = _number(result["circle_size"], "keycount", int, 1, 18)
+        except ValueError:
+            pass
     return result
 
 
@@ -231,12 +281,14 @@ def validate_settings(settings: dict, check_paths=True) -> dict:
         raise ValueError("v30 supports only gamemode 0" if model == "v30" else "gamemode is required")
     result = {"gamemode": mode, "use_server": False}
     for key in _BOOLEANS:
+        if key in {"fast_decoder_loop", "super_timing_fast_loop"} and settings[key] is None:
+            continue
         if key != "hitsounded" or model != "v30":
             result[key] = _bool(settings[key], key)
     for key, spec in _NUMBERS.items():
         if key in {"keycount", "hold_note_ratio"} and mode != 3:
             continue
-        if key == "circle_size" and mode != 0:
+        if key in {"circle_size", "approach_rate"} and mode not in {0, 2}:
             continue
         if key == "scroll_speed_ratio" and mode not in {1, 3}:
             continue
@@ -264,8 +316,6 @@ def validate_settings(settings: dict, check_paths=True) -> dict:
     precision = _text(settings["precision"], "precision")
     if precision not in {"auto", "fp32", "fp16", "bf16", "amp"}:
         raise ValueError("precision must be auto, fp32, fp16, bf16, or amp")
-    if precision == "auto":
-        precision = "bf16" if check_bf16_support()["supported"] else "fp32"
     device = _text(settings["device"], "device")
     if device is None or not re.fullmatch(r"auto|cpu|mps|cuda(?::\d+)?", device):
         raise ValueError("device must be auto, cpu, mps, cuda, or cuda:<index>")
@@ -278,11 +328,14 @@ def validate_settings(settings: dict, check_paths=True) -> dict:
         raise ValueError(f"Unsupported in_context for {model}; allowed: {', '.join(sorted(allowed))}")
     result["in_context"] = list(dict.fromkeys(context))
     if settings["output_type"] is not None:
-        output = [name.upper() for name in _list(settings["output_type"], "output_type")]
+        output = list(dict.fromkeys(name.upper() for name in _list(settings["output_type"], "output_type")))
         if not output or any(name not in _ENUM_NAMES - {"NONE"} for name in output):
             raise ValueError("output_type must contain valid context names")
+        if model == "v30" and output == ["TIMING"] and not result["super_timing"]:
+            raise ValueError("v30 timing-only output requires super_timing")
         result["output_type"] = output
-    paths = {key: _path(settings[key], key) for key in ("audio_path", "beatmap_path", "output_path", "lora_path", "background_image")}
+    paths = {key: _path(settings[key], key) for key in ("audio_path", "beatmap_path", "output_path", "background_image")}
+    lora_path = normalize_lora_path(settings["lora_path"], check_paths=check_paths)
     reference = paths["beatmap_path"]
     if (context or result["add_to_beatmap"] or result["overwrite_reference_beatmap"]) and reference is None:
         raise ValueError("Context, add_to_beatmap, and overwrite_reference_beatmap require a reference beatmap")
@@ -307,13 +360,12 @@ def validate_settings(settings: dict, check_paths=True) -> dict:
         for key in ("audio_path", "background_image"):
             if paths[key] is not None and not paths[key].is_file():
                 raise ValueError(f"{key} must point to an existing file")
-        if paths["lora_path"] is not None and not (paths["lora_path"].is_file() or paths["lora_path"].is_dir()):
-            raise ValueError("lora_path must point to an existing file or folder")
         output = paths["output_path"]
         if output.exists() and not output.is_dir():
             raise ValueError("output_path must be a directory")
         if any(parent.exists() and not parent.is_dir() for parent in output.parents):
             raise ValueError("output_path has a parent that is not a directory")
+    result["lora_path"] = lora_path
     for key, path in paths.items():
         result["background" if key == "background_image" else key] = str(path) if path is not None else None
     return result

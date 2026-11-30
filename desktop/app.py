@@ -3,8 +3,9 @@
 import json
 import os
 from pathlib import Path
+import sys
 
-from PyQt6.QtCore import Qt, QSettings, QTimer, QUrl
+from PyQt6.QtCore import Qt, QProcess, QSettings, QTimer, QUrl
 from PyQt6.QtGui import QAction, QDesktopServices, QFont, QIcon, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox,
@@ -15,8 +16,8 @@ from PyQt6.QtWidgets import (
 )
 
 from desktop.core import (
-    DEFAULTS, MODELS, ROOT, check_bf16_support, export_settings,
-    load_settings, optimal_compute_settings, read_reference, validate_settings,
+    DEFAULTS, MODELS, ROOT, export_settings,
+    load_settings, read_reference, validate_settings,
 )
 from desktop.credits import CreditsDialog
 from desktop.descriptors import DescriptorPanel
@@ -137,6 +138,10 @@ class MainWindow(QMainWindow):
         self._elapsed_seconds = 0
         self._last_output_dir = None
         self._pending_training_settings = None
+        self._starting_generation = False
+        self._compute_process = None
+        self._polling_close = False
+        self._offering_force_close = False
         self.job = InferenceJob(self)
         self.job.output.connect(self._append_log)
         self.job.stage.connect(self._set_stage)
@@ -150,9 +155,13 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._close_poll = QTimer(self)
         self._close_poll.setSingleShot(True)
-        self._close_poll.timeout.connect(self.close)
+        self._close_poll.timeout.connect(self._poll_close)
+        self._force_close_timer = QTimer(self)
+        self._force_close_timer.setSingleShot(True)
+        self._force_close_timer.setInterval(10000)
+        self._force_close_timer.timeout.connect(self._offer_force_close)
+        self.job.activity_changed.connect(self._training_activity_changed)
         initial = dict(DEFAULTS)
-        needs_save = False
         if restore:
             cached_compute = None
             try:
@@ -165,19 +174,6 @@ class MainWindow(QMainWindow):
                 stored = self.preferences.value("generationSettings", "")
                 if stored:
                     initial = load_settings(json.loads(stored))
-                else:
-                    if not (isinstance(cached_compute, dict) and "device" in cached_compute and "precision" in cached_compute):
-                        bf16_info = check_bf16_support()
-                        detected = optimal_compute_settings()
-                        cached_compute = {
-                            "device": detected["device"],
-                            "precision": detected["precision"],
-                            "bf16": bf16_info,
-                        }
-                        self.preferences.setValue("cachedOptimalCompute", json.dumps(cached_compute, ensure_ascii=False))
-                    initial["device"] = cached_compute["device"]
-                    initial["precision"] = cached_compute["precision"]
-                    needs_save = True
             except (ValueError, TypeError, KeyError):
                 self.statusBar().showMessage("Saved settings could not be loaded. Using defaults.", 8000)
             if isinstance(cached_compute, dict):
@@ -192,8 +188,6 @@ class MainWindow(QMainWindow):
             if geometry:
                 self.restoreGeometry(geometry)
         self.apply_settings(initial)
-        if needs_save:
-            self._save_preferences()
         self.fields["model"].currentIndexChanged.connect(self._update_capabilities)
         self.fields["gamemode"].currentIndexChanged.connect(self._update_capabilities)
         self.fields["beatmap_path"].edit.textChanged.connect(self._update_capabilities)
@@ -205,10 +199,11 @@ class MainWindow(QMainWindow):
 
     def _build_menu(self):
         menu = self.menuBar().addMenu("&File")
+        self.generation_actions = []
         for title, shortcut, callback in (
             ("Choose &audio…", "Ctrl+O", self._choose_audio),
             ("&Import settings…", "Ctrl+Shift+O", self.import_settings),
-            ("&Export settings…", "Ctrl+S", self.export_settings),
+            ("&Export settings…", "Ctrl+S", self._export_workspace_settings),
             ("&Reset settings", "", self.reset_settings),
             ("E&xit", "Ctrl+Q", self.close),
         ):
@@ -217,7 +212,12 @@ class MainWindow(QMainWindow):
                 action.setShortcut(QKeySequence(shortcut))
             action.triggered.connect(callback)
             menu.addAction(action)
+            if shortcut == "Ctrl+S":
+                self.export_action = action
+            elif shortcut != "Ctrl+Q":
+                self.generation_actions.append(action)
         run = QAction("Generate", self)
+        self.generate_action = run
         run.setShortcut(QKeySequence("Ctrl+Return"))
         run.triggered.connect(self.start_generation)
         self.addAction(run)
@@ -337,15 +337,31 @@ class MainWindow(QMainWindow):
         self.workspace_subtitle.setText("Dataset to adapter  ·  Mapperatorinator Desktop" if training else "Audio to osu!  ·  Mapperatorinator Desktop")
         for button in self.generation_settings_buttons:
             button.setVisible(not training)
+        self.generate_action.setEnabled(not training and not self._closing)
+        for action in self.generation_actions:
+            action.setEnabled(not training)
+        self.export_action.setText("Export training YAML…" if training else "&Export settings…")
+
+    def _export_workspace_settings(self):
+        if self.pages.currentWidget() is self.training_page:
+            self.training_page._save_yaml()
+        else:
+            self.export_settings()
+
+    def _inference_busy(self):
+        return self._starting_generation or self.job.running or self.job.unloading or self._pending_training_settings is not None
 
     def _training_activity_changed(self):
-        self.generate_button.setEnabled(not (self.job.running or self.training_page.running))
+        busy = self._inference_busy()
+        self.generate_button.setEnabled(not (busy or self.training_page.running or self._closing))
+        if self.training_page._inference_busy != (busy or self._closing):
+            self.training_page.set_inference_busy(busy or self._closing)
         if self._closing:
             self._close_poll.start(100)
 
     def start_training(self, settings):
-        if self.job.running:
-            self.training_page.validation_label.setText("Wait for generation to finish before starting training.")
+        if self._inference_busy() or self._closing:
+            self.training_page.validation_label.setText("Wait for generation or model unloading to finish before starting training.")
             return
         if self.training_page.running:
             self.training_page.validation_label.setText("Wait for training or dataset import to finish before starting another job.")
@@ -359,6 +375,7 @@ class MainWindow(QMainWindow):
             return
         if self.job.process is not None:
             self._pending_training_settings = settings
+            self._training_activity_changed()
             self.training_page.validation_label.setText("Unloading the inference model before training…")
             self.job.unload_model()
             if self.job.process is None:
@@ -373,6 +390,7 @@ class MainWindow(QMainWindow):
     def _launch_pending_training(self):
         settings = self._pending_training_settings
         self._pending_training_settings = None
+        self._training_activity_changed()
         if settings is not None and not self._closing:
             self._launch_training(settings)
 
@@ -455,7 +473,7 @@ class MainWindow(QMainWindow):
         context_layout = QVBoxLayout(self.context_box)
         context_layout.setContentsMargins(0, 0, 0, 0)
         context_layout.addWidget(QLabel("Use from reference"))
-        for key, label in (("TIMING", "Timing"), ("KIAI", "Kiai sections"), ("GD", "Guest difficulty context"), ("NO_HS", "Beatmap without hitsounds"), ("MAP", "Full beatmap context")):
+        for key, label in (("TIMING", "Timing"), ("KIAI", "Kiai sections"), ("GD", "Guest difficulty context"), ("NO_HS", "Beatmap without hitsounds")):
             checkbox = QCheckBox(label)
             self.contexts[key] = checkbox
             context_layout.addWidget(checkbox)
@@ -499,7 +517,7 @@ class MainWindow(QMainWindow):
         form = self._form(layout)
         self._field(form, "mapper_id", "Mapper user ID", "Optional osu! user ID")
         self._field(form, "cfg_scale", "Guidance scale", "1.0", "Higher values strengthen mapper and descriptor guidance.")
-        self._field(form, "lora_path", "LoRA adapter folder", path={"folder": True}, tooltip="Optional local adapter folder. A weights file path may also be pasted here.")
+        self._field(form, "lora_path", "LoRA adapter folder", path={"folder": True}, tooltip="Local adapter folder or Hugging Face owner/repo ID. A local weights file is resolved to its adapter folder, which must contain adapter_config.json.")
         self.descriptor_panel = DescriptorPanel()
         layout.addWidget(self.descriptor_panel)
         self.style_hint = QLabel()
@@ -539,9 +557,10 @@ class MainWindow(QMainWindow):
         self.compute_status_label.setObjectName("hint")
         self.compute_status_label.setWordWrap(True)
         form.addRow("", self.compute_status_label)
-        self._field(form, "fast_decoder_loop", "Use fast decoder loop", check=True, tooltip="CUDA optimization. The backend falls back where unsupported.")
-        self._field(form, "super_timing_fast_loop", "Use fast decoder for super timing", check=True)
-        note = QLabel("Generation runs one job at a time. The model loads for each run and GPU memory is released when the worker exits. The first run may download model weights.")
+        fast_choices = [("Model default", None), ("Enabled", True), ("Disabled", False)]
+        self._field(form, "fast_decoder_loop", "Fast decoder loop", choices=fast_choices, tooltip="Inherit the model's CUDA optimization by default. The backend falls back where unsupported.")
+        self._field(form, "super_timing_fast_loop", "Fast decoder for super timing", choices=fast_choices)
+        note = QLabel("Generation runs one job at a time. The resident worker keeps models warm for five minutes after generation, then unloads them. Starting training unloads inference models first. The first run may download model weights.")
         note.setObjectName("hint")
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -632,6 +651,9 @@ class MainWindow(QMainWindow):
                         index = widget.findData(int(value))
                     except (ValueError, TypeError):
                         pass
+                if index < 0 and key == "device" and isinstance(value, str) and value.startswith("cuda:") and value[5:].isdigit():
+                    widget.addItem(f"CUDA device {value[5:]}", value)
+                    index = widget.count() - 1
                 if index >= 0:
                     widget.setCurrentIndex(index)
             elif isinstance(widget, QPlainTextEdit):
@@ -667,7 +689,7 @@ class MainWindow(QMainWindow):
         self._row_visible("year", model != "v30")
         self._row_visible("hitsounded", model != "v30")
         self._row_visible("keycount", mode == 3)
-        self._row_visible("circle_size", mode == 0)
+        self._row_visible("circle_size", mode in (0, 2))
         self._row_visible("hold_note_ratio", mode == 3)
         self._row_visible("scroll_speed_ratio", mode in (1, 3))
         self._row_visible("approach_rate", mode in (0, 2))
@@ -706,19 +728,84 @@ class MainWindow(QMainWindow):
         if isinstance(payload, dict) and isinstance(payload.get("bf16"), dict):
             self.compute_status_label.setText(self._format_compute_status(payload, payload["bf16"]))
 
+    def _compute_probe_command(self):
+        script = (
+            "import json; from desktop.core import check_bf16_support, optimal_compute_settings; "
+            "bf16 = check_bf16_support(use_cache=False); "
+            "payload = dict(optimal_compute_settings(), bf16=bf16); "
+            "print('MAPPERATORINATOR_COMPUTE ' + json.dumps(payload), flush=True)"
+        )
+        return sys.executable, ["-u", "-c", script]
+
     def detect_optimal_compute(self, refresh=True):
-        bf16_info = check_bf16_support(use_cache=not refresh)
-        detected = optimal_compute_settings(use_cache=not refresh)
-        settings = self.settings()
-        settings.update(detected)
-        self.apply_settings(settings)
-        payload = {"device": detected["device"], "precision": detected["precision"], "bf16": bf16_info}
-        self.preferences.setValue("cachedOptimalCompute", json.dumps(payload, ensure_ascii=False))
-        self._save_preferences()
-        status = self._format_compute_status(detected, bf16_info)
-        self.compute_status_label.setText(status)
-        self.statusBar().showMessage(status, 8000)
-        return payload
+        if self._compute_process is not None or self._closing:
+            return
+        if not refresh:
+            try:
+                payload = json.loads(self.preferences.value("cachedOptimalCompute", ""))
+                if isinstance(payload, dict) and isinstance(payload.get("bf16"), dict):
+                    self._apply_compute_cache_label(payload)
+                    return
+            except (ValueError, TypeError):
+                pass
+        process = QProcess(self)
+        self._compute_process = process
+        process.setWorkingDirectory(str(ROOT))
+        process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        process.finished.connect(lambda code, _status, p=process: self._compute_probe_finished(p, code))
+        process.errorOccurred.connect(lambda error, p=process: self._compute_probe_error(p, error))
+        timer = QTimer(process)
+        timer.setSingleShot(True)
+        timer.timeout.connect(lambda p=process: self._compute_probe_timeout(p))
+        timer.start(120000)
+        self.detect_compute_button.setEnabled(False)
+        self.compute_status_label.setText("Testing device and BF16 support in a separate process…")
+        program, arguments = self._compute_probe_command()
+        process.start(program, arguments)
+
+    def _compute_probe_error(self, process, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self._compute_probe_finished(process, -1)
+
+    def _compute_probe_timeout(self, process):
+        if process is self._compute_process:
+            self._compute_process = None
+            self.detect_compute_button.setEnabled(not self._closing)
+            process.finished.connect(process.deleteLater)
+            message = "Hardware detection timed out. Automatic selection is still available."
+            self.compute_status_label.setText(message)
+            self.statusBar().showMessage(message, 8000)
+            process.kill()
+
+    def _compute_probe_finished(self, process, code):
+        if process is not self._compute_process:
+            return
+        output = bytes(process.readAllStandardOutput()).decode("utf-8", errors="replace")
+        self._compute_process = None
+        process.deleteLater()
+        self.detect_compute_button.setEnabled(not self._closing)
+        if self._closing:
+            return
+        try:
+            if code != 0:
+                raise ValueError("Hardware detection could not complete. Automatic selection is still available.")
+            prefix = "MAPPERATORINATOR_COMPUTE "
+            line = next(line for line in reversed(output.splitlines()) if line.startswith(prefix))
+            payload = json.loads(line[len(prefix):])
+            if not isinstance(payload, dict) or payload.get("device") not in ("cuda", "cpu", "mps") or payload.get("precision") not in ("fp32", "bf16", "fp16", "amp") or not isinstance(payload.get("bf16"), dict):
+                raise ValueError("Hardware detection returned an invalid result.")
+            settings = self.settings()
+            settings.update(device=payload["device"], precision=payload["precision"])
+            self.apply_settings(settings)
+            self.preferences.setValue("cachedOptimalCompute", json.dumps(payload, ensure_ascii=False))
+            self._save_preferences()
+            status = self._format_compute_status(payload, payload["bf16"])
+            self.compute_status_label.setText(status)
+            self.statusBar().showMessage(status, 8000)
+        except (ValueError, TypeError, StopIteration) as exc:
+            message = str(exc) or "Hardware detection returned no result. Automatic selection is still available."
+            self.compute_status_label.setText(message)
+            self.statusBar().showMessage(message, 8000)
 
     def import_settings(self):
         path, _ = QFileDialog.getOpenFileName(self, "Import generation settings", str(ROOT), "JSON settings (*.json)")
@@ -755,7 +842,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(message, 10000)
 
     def start_generation(self):
-        if self.job.running:
+        if self._closing or self._inference_busy() or self.pages.currentWidget() is self.training_page:
             return
         if self.training_page.running:
             self._show_error("Wait for training or dataset import to finish before starting generation.")
@@ -782,26 +869,34 @@ class MainWindow(QMainWindow):
         self._last_output_dir = overrides["output_path"]
         self.progress_bar.setRange(0, 0)
         self._elapsed_seconds = 0
+        self._starting_generation = True
         self._set_busy(True)
         self.summary_label.setText(f"Generating with {values['model'].upper()} · settings captured for this run")
         try:
             self.job.start(values["model"], overrides)
         except (OSError, RuntimeError, ValueError) as exc:
+            self._starting_generation = False
             self._set_busy(False)
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(0)
             self._set_stage("Could not start generation")
             self._show_error(str(exc))
             return
-        self.log_button.setEnabled(True)
-        self.elapsed_label.setText("Elapsed 0:00")
-        self.clock.start()
+        self._starting_generation = False
+        self._set_busy(self.job.running)
+        self._training_activity_changed()
+        if self.job.running:
+            self.log_button.setEnabled(True)
+            self.elapsed_label.setText("Elapsed 0:00")
+            self.clock.start()
         self._save_preferences()
 
     def _set_busy(self, busy):
-        self.generate_button.setEnabled(not (busy or self.training_page.running))
-        self.cancel_button.setEnabled(busy)
-        self.training_page.set_inference_busy(busy)
+        busy = busy or self._inference_busy()
+        self.generate_button.setEnabled(not (busy or self.training_page.running or self._closing))
+        self.cancel_button.setEnabled(busy and not self.job.unloading and self._pending_training_settings is None)
+        if self.training_page._inference_busy != (busy or self._closing):
+            self.training_page.set_inference_busy(busy or self._closing)
 
     def cancel_generation(self):
         self.cancel_button.setEnabled(False)
@@ -874,6 +969,49 @@ class MainWindow(QMainWindow):
         self.preferences.setValue("geometry", self.saveGeometry())
         self.preferences.sync()
 
+    def _poll_close(self):
+        self._polling_close = True
+        try:
+            self.close()
+        finally:
+            self._polling_close = False
+
+    def _offer_force_close(self):
+        self._force_close_timer.stop()
+        if self._offering_force_close or not self._closing or not self.training_page.job.running:
+            return
+        self._offering_force_close = True
+        try:
+            answer = QMessageBox.question(
+                self, "Training is still stopping",
+                "Training has not reached a safe checkpoint yet. Force stop it and close? Unsaved progress will be lost.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer == QMessageBox.StandardButton.Yes:
+                self.training_page.job.cancel(force=True)
+            else:
+                self._force_close_timer.start()
+        finally:
+            self._offering_force_close = False
+
+    def _stop_compute_probe(self):
+        process = self._compute_process
+        if process is not None:
+            self._compute_process = None
+            process.kill()
+            process.waitForFinished(3000)
+            process.deleteLater()
+
+    def shutdown(self):
+        self._closing = True
+        self._pending_training_settings = None
+        self._stop_compute_probe()
+        self.job.shutdown()
+        self.training_page.shutdown()
+        self._close_poll.stop()
+        self._force_close_timer.stop()
+
     def closeEvent(self, event):
         if self.job.running or self.training_page.running:
             if not self._closing:
@@ -890,13 +1028,24 @@ class MainWindow(QMainWindow):
                     event.ignore()
                     return
                 self._closing = True
+                self._pending_training_settings = None
+                self._training_activity_changed()
                 if self.job.running:
                     self.cancel_generation()
-                self.training_page.shutdown()
+                self.training_page.import_job.cancel()
+                self.training_page.job.shutdown()
+                self._force_close_timer.start()
+            elif not self._polling_close:
+                self._offer_force_close()
             self._close_poll.start(200)
             event.ignore()
             return
+        self._closing = True
+        self._pending_training_settings = None
+        self._close_poll.stop()
+        self._force_close_timer.stop()
         self._save_preferences()
+        self.shutdown()
         event.accept()
 
     def dragEnterEvent(self, event):
@@ -904,13 +1053,19 @@ class MainWindow(QMainWindow):
             event.acceptProposedAction()
 
     def dropEvent(self, event):
+        generation_input = False
         for url in event.mimeData().urls():
+            if not url.isLocalFile():
+                continue
             path = Path(url.toLocalFile())
             if path.suffix.lower() == ".osu":
                 self.fields["beatmap_path"].edit.setText(str(path))
+                generation_input = True
             elif path.suffix.lower() in {".mp3", ".wav", ".ogg", ".m4a", ".flac"}:
                 self.fields["audio_path"].edit.setText(str(path))
-        self.navigation.setCurrentRow(0)
+                generation_input = True
+        if generation_input:
+            self.navigation.setCurrentRow(0)
         event.acceptProposedAction()
 
 
@@ -921,7 +1076,6 @@ def run():
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)
     window = MainWindow()
-    app.aboutToQuit.connect(window.job.shutdown)
-    app.aboutToQuit.connect(window.training_page.shutdown)
+    app.aboutToQuit.connect(window.shutdown)
     window.show()
     return app.exec()

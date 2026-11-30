@@ -4,13 +4,14 @@ import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import QEventLoop, QSettings, QTimer, Qt
+from PyQt6.QtCore import QEventLoop, QProcess, QSettings, QTimer, Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QLabel, QMessageBox
 
@@ -160,6 +161,66 @@ class WindowTests(unittest.TestCase):
         APP.processEvents()
         self.assertFalse(self.window.isVisible())
 
+    def test_second_close_offers_force_stop_for_local_training(self):
+        self.window.training_page.job._running = True
+        try:
+            with (
+                patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes),
+                patch.object(self.window.training_page.job, "shutdown") as shutdown,
+                patch.object(self.window.training_page.job, "cancel") as cancel,
+            ):
+                self.window.close()
+                shutdown.assert_called_once()
+                cancel.assert_not_called()
+                self.assertTrue(self.window.isVisible())
+                self.window.close()
+                cancel.assert_called_once_with(force=True)
+        finally:
+            self.window.training_page.job._running = False
+            self.window._close_poll.stop()
+            self.window._force_close_timer.stop()
+
+    def test_force_close_dialog_stops_timer_and_ignores_reentry(self):
+        self.window._closing = True
+        self.window.training_page.job._running = True
+        self.window._force_close_timer.start()
+        questions = []
+
+        def answer(*_args):
+            questions.append(True)
+            self.assertFalse(self.window._force_close_timer.isActive())
+            if len(questions) == 1:
+                self.window._offer_force_close()
+            return QMessageBox.StandardButton.No
+
+        try:
+            with patch.object(QMessageBox, "question", side_effect=answer):
+                self.window._offer_force_close()
+            self.assertEqual(len(questions), 1)
+            self.assertFalse(self.window._offering_force_close)
+            self.assertTrue(self.window._force_close_timer.isActive())
+            with patch.object(QMessageBox, "question", side_effect=RuntimeError("dialog failed")):
+                with self.assertRaisesRegex(RuntimeError, "dialog failed"):
+                    self.window._offer_force_close()
+            self.assertFalse(self.window._offering_force_close)
+            self.assertFalse(self.window._force_close_timer.isActive())
+            with (
+                patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes),
+                patch.object(self.window.training_page.job, "cancel") as cancel,
+            ):
+                self.window._offer_force_close()
+            cancel.assert_called_once_with(force=True)
+        finally:
+            self.window.training_page.job._running = False
+            self.window._force_close_timer.stop()
+
+    def test_force_close_stops_timer_when_training_has_already_finished(self):
+        self.window._force_close_timer.start()
+        with patch.object(QMessageBox, "question") as question:
+            self.window._offer_force_close()
+        question.assert_not_called()
+        self.assertFalse(self.window._force_close_timer.isActive())
+
     def test_timing_only_export_import(self):
         self.window.fields["output_type"].setCurrentIndex(1)
         settings = export_settings(self.window.settings())
@@ -188,6 +249,89 @@ class WindowTests(unittest.TestCase):
         finally:
             dialog.deleteLater()
 
+    def test_training_workspace_shortcuts_are_scoped(self):
+        self.window.navigation.setCurrentRow(4)
+        self.assertFalse(self.window.generate_action.isEnabled())
+        with patch.object(self.window.training_page, "_save_yaml") as save_yaml:
+            self.window.export_action.trigger()
+        save_yaml.assert_called_once()
+        with patch.object(self.window.job, "start") as start:
+            self.window.start_generation()
+        start.assert_not_called()
+        self.window.navigation.setCurrentRow(0)
+        self.assertTrue(self.window.generate_action.isEnabled())
+
+    def test_generation_keeps_training_controls_busy_after_start(self):
+        audio = Path(self.directory.name) / "song.mp3"
+        audio.touch()
+        self.window.fields["audio_path"].edit.setText(str(audio))
+        def start(*_args):
+            self.window.job._done = False
+        with patch.object(self.window.job, "start", side_effect=start):
+            self.window.start_generation()
+        try:
+            self.assertFalse(self.window.generate_button.isEnabled())
+            self.assertFalse(self.window.training_page.start_button.isEnabled())
+            self.assertTrue(self.window.training_page._inference_busy)
+        finally:
+            self.window.job._done = True
+            self.window.clock.stop()
+            self.window._job_finished("cancelled", "Test complete.")
+
+    def test_synchronous_generation_start_failure_restores_controls_and_clock(self):
+        audio = Path(self.directory.name) / "song.mp3"
+        audio.touch()
+        self.window.fields["audio_path"].edit.setText(str(audio))
+
+        def fail_to_start(process, *_args):
+            process.errorOccurred.emit(QProcess.ProcessError.FailedToStart)
+
+        with (
+            patch("desktop.jobs.QStandardPaths.writableLocation", return_value=self.directory.name),
+            patch.object(QProcess, "start", new=fail_to_start),
+        ):
+            self.window.start_generation()
+        self.assertFalse(self.window.job.running)
+        self.assertFalse(self.window.cancel_button.isEnabled())
+        self.assertTrue(self.window.generate_button.isEnabled())
+        self.assertFalse(self.window.clock.isActive())
+        self.assertFalse(self.window.training_page._inference_busy)
+        self.assertEqual(self.window.stage_label.text(), "Failed")
+
+    def test_pending_training_disables_gpu_and_import_controls(self):
+        self.window._pending_training_settings = {"preset": "lora_v32"}
+        self.window._training_activity_changed()
+        self.assertFalse(self.window.generate_button.isEnabled())
+        self.assertFalse(self.window.training_page.start_button.isEnabled())
+        with patch.object(self.window.job, "start") as start:
+            self.window.start_generation()
+        start.assert_not_called()
+        self.window._pending_training_settings = None
+        self.window._training_activity_changed()
+        self.assertTrue(self.window.generate_button.isEnabled())
+
+    def test_close_clears_pending_training_before_worker_shutdown(self):
+        self.window._pending_training_settings = {"preset": "lora_v32"}
+        with patch.object(self.window, "_launch_training") as launch:
+            self.window.close()
+            self.window._on_model_unloaded()
+        self.assertTrue(self.window._closing)
+        self.assertIsNone(self.window._pending_training_settings)
+        launch.assert_not_called()
+        self.assertFalse(self.window.isVisible())
+
+    def test_fast_decoder_defaults_roundtrip_and_indexed_cuda(self):
+        values = self.window.settings()
+        self.assertIsNone(values["fast_decoder_loop"])
+        self.assertIsNone(values["super_timing_fast_loop"])
+        values.update(fast_decoder_loop=False, super_timing_fast_loop=True, device="cuda:2")
+        self.window.apply_settings(values)
+        actual = self.window.settings()
+        self.assertIs(actual["fast_decoder_loop"], False)
+        self.assertIs(actual["super_timing_fast_loop"], True)
+        self.assertEqual(actual["device"], "cuda:2")
+        self.assertNotIn("MAP", self.window.contexts)
+
     def test_bf16_compute_option_and_preference_caching(self):
         precision_box = self.window.fields["precision"]
         auto_idx = precision_box.findData("auto")
@@ -200,13 +344,18 @@ class WindowTests(unittest.TestCase):
             "compute_capability": "8.9",
             "reason": "GPU supports bf16",
         }
-        with (
-            patch("desktop.app.check_bf16_support", return_value=bf16_payload) as mock_bf16,
-            patch("desktop.app.optimal_compute_settings", return_value={"device": "cuda", "precision": "bf16"}) as mock_opt,
-        ):
+        payload = {"device": "cuda", "precision": "bf16", "bf16": bf16_payload}
+        script = "print(" + repr("MAPPERATORINATOR_COMPUTE " + json.dumps(payload)) + ")"
+        command = (sys.executable, ["-u", "-c", script])
+        with patch.object(self.window, "_compute_probe_command", return_value=command):
             self.window.detect_optimal_compute(refresh=True)
-        mock_bf16.assert_called_once_with(use_cache=False)
-        mock_opt.assert_called_once_with(use_cache=False)
+            self.assertFalse(self.window.detect_compute_button.isEnabled())
+            loop = QEventLoop()
+            self.window._compute_process.finished.connect(loop.quit)
+            QTimer.singleShot(10000, loop.quit)
+            loop.exec()
+        self.assertIsNone(self.window._compute_process)
+        self.assertTrue(self.window.detect_compute_button.isEnabled())
         self.assertEqual(self.window.settings()["device"], "cuda")
         self.assertEqual(self.window.settings()["precision"], "bf16")
         self.assertIn("RTX Test", self.window.compute_status_label.text())
@@ -216,10 +365,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(json.loads(cached_raw)["precision"], "bf16")
 
         # Reopening with restore=True loads the cached settings without re-probing hardware.
-        with (
-            patch("desktop.app.check_bf16_support", side_effect=AssertionError("Should use cached setting")),
-            patch("desktop.app.optimal_compute_settings", side_effect=AssertionError("Should use cached setting")),
-        ):
+        with patch.object(MainWindow, "detect_optimal_compute", side_effect=AssertionError("Startup must not probe hardware")):
             restored = MainWindow(restore=True)
         try:
             self.assertEqual(restored.settings()["device"], "cuda")
@@ -229,24 +375,84 @@ class WindowTests(unittest.TestCase):
             restored.job.shutdown()
             restored.deleteLater()
 
-        # Clearing QSettings runs detection on first restore=True launch and caches it.
+        # A fresh installation stays automatic and never imports PyTorch in the window.
         self.window.preferences.clear()
         self.window.preferences.sync()
-        with (
-            patch("desktop.app.check_bf16_support", return_value=bf16_payload) as mock_bf16_first,
-            patch("desktop.app.optimal_compute_settings", return_value={"device": "cuda", "precision": "bf16"}) as mock_opt_first,
-        ):
+        with patch.object(MainWindow, "detect_optimal_compute", side_effect=AssertionError("Startup must not probe hardware")):
             first_launch = MainWindow(restore=True)
         try:
-            mock_bf16_first.assert_called_once()
-            mock_opt_first.assert_called_once()
-            self.assertEqual(first_launch.settings()["device"], "cuda")
-            self.assertEqual(first_launch.settings()["precision"], "bf16")
-            self.assertTrue(first_launch.preferences.value("generationSettings", ""))
-            self.assertTrue(first_launch.preferences.value("cachedOptimalCompute", ""))
+            self.assertEqual(first_launch.settings()["device"], "auto")
+            self.assertIsNone(first_launch._compute_process)
+            self.assertFalse(first_launch.preferences.value("cachedOptimalCompute", ""))
         finally:
-            first_launch.job.shutdown()
+            first_launch.shutdown()
             first_launch.deleteLater()
+
+    def test_first_window_does_not_import_pytorch(self):
+        script = (
+            "import sys,tempfile; from PyQt6.QtCore import QSettings; "
+            "from PyQt6.QtWidgets import QApplication; "
+            "from desktop.app import MainWindow; "
+            "directory=tempfile.TemporaryDirectory(); "
+            "QSettings.setDefaultFormat(QSettings.Format.IniFormat); "
+            "QSettings.setPath(QSettings.Format.IniFormat,QSettings.Scope.UserScope,directory.name); "
+            "app=QApplication([]); app.setOrganizationName('Startup Test'); "
+            "app.setApplicationName('Startup Test'); "
+            "window=MainWindow(restore=True); "
+            "assert 'torch' not in sys.modules, 'GUI loaded PyTorch'; "
+            "assert window.settings()['device']=='auto'; window.shutdown()"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[1],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_compute_probe_timeout_clears_state_before_kill_and_preserves_message(self):
+        for closing in (False, True):
+            with self.subTest(closing=closing):
+                process = Mock()
+                self.window._closing = closing
+                self.window._compute_process = process
+                self.window.detect_compute_button.setEnabled(False)
+
+                def finish_during_kill():
+                    self.assertIsNone(self.window._compute_process)
+                    self.assertEqual(self.window.detect_compute_button.isEnabled(), not closing)
+                    self.window._compute_probe_finished(process, -1)
+
+                process.kill.side_effect = finish_during_kill
+                self.window._compute_probe_timeout(process)
+                self.assertIsNone(self.window._compute_process)
+                self.assertEqual(self.window.detect_compute_button.isEnabled(), not closing)
+                process.finished.connect.assert_called_once_with(process.deleteLater)
+                process.kill.assert_called_once_with()
+                self.assertIn("timed out", self.window.compute_status_label.text())
+                self.assertEqual(self.window.statusBar().currentMessage(), self.window.compute_status_label.text())
+        self.window._closing = False
+
+    def test_stale_compute_probe_timeout_cannot_clear_new_probe(self):
+        old, current = Mock(), Mock()
+        self.window._compute_process = current
+        try:
+            self.window._compute_probe_timeout(old)
+            self.assertIs(self.window._compute_process, current)
+            old.kill.assert_not_called()
+            current.kill.assert_not_called()
+        finally:
+            self.window._compute_process = None
+
+    def test_compute_probe_failure_preserves_automatic_device(self):
+        command = (sys.executable, ["-u", "-c", "raise SystemExit(7)"])
+        with patch.object(self.window, "_compute_probe_command", return_value=command):
+            self.window.detect_optimal_compute()
+            loop = QEventLoop()
+            self.window._compute_process.finished.connect(loop.quit)
+            QTimer.singleShot(10000, loop.quit)
+            loop.exec()
+        self.assertEqual(self.window.settings()["device"], "auto")
+        self.assertTrue(self.window.detect_compute_button.isEnabled())
+        self.assertIn("could not complete", self.window.compute_status_label.text())
 
 
 class JobTests(unittest.TestCase):

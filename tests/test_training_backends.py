@@ -707,8 +707,22 @@ class PreflightRegressionTests(unittest.TestCase):
             self.assertTrue(payload["status_valid"])
             self.assertFalse(payload["process_alive"])
             self.assertIn("scan_complete", payload)
+    def test_status_inspection_preserves_current_telemetry_record(self):
+        with tempfile.TemporaryDirectory() as directory:
+            status_path = Path(directory) / "run.status.json"
+            record = {"run_id": "run1", "status": "running", "step": 17,
+                      "metrics": {"train/loss": .4}, "lora_path": "/runs/run1/checkpoint/lora",
+                      "started_at": "2026-01-01T00:00:00Z"}
+            status_path.write_text(json.dumps(record), encoding="utf-8")
+            result = subprocess.run([sys.executable, "-c", STATUS_SCRIPT, "run1", str(status_path)],
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            payload = json.loads(result.stdout)
+            self.assertTrue(payload["status_valid"])
+            self.assertEqual(payload["status"], "running")
+            self.assertEqual(payload["record"], record)
 
-
+    def test_path_preflight_checks_metadata_without_creating_output(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             dataset = root / "dataset with spaces"

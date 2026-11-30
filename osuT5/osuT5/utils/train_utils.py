@@ -28,11 +28,28 @@ from ..config import TrainConfig
 logger = get_logger(__name__)
 
 
-def maybe_cleanup_wandb_cache(args: TrainConfig):
-    if not args.checkpoint.cleanup_wandb_cache_before_save:
-        return
+def _wandb_is_active(args: TrainConfig) -> bool:
+    return (
+        args.logging.log_with == "wandb"
+        and args.logging.mode != "disabled"
+        and wandb.run is not None
+        and not getattr(wandb.run, "disabled", False)
+    )
 
-    if args.logging.log_with != "wandb":
+
+def _get_wandb_tracker(accelerator: Accelerator, args: TrainConfig):
+    if not accelerator.is_main_process or not _wandb_is_active(args):
+        return None
+    try:
+        tracker = accelerator.get_tracker("wandb")
+    except ValueError:
+        return None
+    # With no trackers, Accelerate returns a blank GeneralTracker, not None.
+    return tracker if getattr(tracker, "name", None) == "wandb" else None
+
+
+def maybe_cleanup_wandb_cache(args: TrainConfig):
+    if not args.checkpoint.cleanup_wandb_cache_before_save or not _wandb_is_active(args):
         return
 
     wandb_executable = shutil.which("wandb")
@@ -94,6 +111,7 @@ def maybe_save_checkpoint(
         events: TrainingEventEmitter | None = None,
         force: bool = False,
         save_reason: str = "scheduled",
+        tokenizer: Tokenizer | None = None,
 ):
     if force or (
             shared.current_train_step > args.optim.total_steps
@@ -114,60 +132,65 @@ def maybe_save_checkpoint(
         # Saving T5 has an issue that safe serialization removes shared tensors and then the model can't be loaded.
         saved_dir = accelerator.save_state(output_dir=None, safe_serialization=False)
 
-        if not accelerator.is_main_process:
-            return None
+        try:
+            if not accelerator.is_main_process:
+                return None
 
-        output_dir = Path(saved_dir)
+            output_dir = Path(saved_dir).resolve()
 
-        lora_output_dir = None
-        if args.enable_lora:
-            unwrapped_model = accelerator.unwrap_model(model)
-            lora_output_dir = output_dir / "lora"
-            unwrapped_model.save_pretrained(lora_output_dir)
-            save_lora_checkpoint_metadata(lora_output_dir, args)
+            lora_output_dir = None
+            if args.enable_lora:
+                unwrapped_model = accelerator.unwrap_model(model)
+                lora_output_dir = output_dir / "lora"
+                unwrapped_model.save_pretrained(lora_output_dir)
+                save_lora_checkpoint_metadata(lora_output_dir, args, tokenizer=tokenizer)
 
-        if events is not None:
-            events.emit(
-                "checkpoint",
-                step=shared.current_train_step,
-                total_steps=args.optim.total_steps,
-                checkpoint_path=output_dir,
-                lora_path=lora_output_dir,
-                reason=save_reason,
-            )
+            if events is not None:
+                events.emit(
+                    "checkpoint",
+                    step=shared.current_train_step,
+                    total_steps=args.optim.total_steps,
+                    checkpoint_path=output_dir,
+                    lora_path=lora_output_dir,
+                    metrics={"loss": shared.current_loss} if np.isfinite(shared.current_loss) else None,
+                    reason=save_reason,
+                )
 
-        wandb_tracker = accelerator.get_tracker("wandb")
-        if wandb_tracker is not None:
-            art = wandb.Artifact(
-                f"osuT5-{wandb.run.id}",
-                type="model",
-                metadata={
-                    "format": "accelerate",
-                    "src_seq_len": args.data.src_seq_len,
-                    "tgt_seq_len": args.data.tgt_seq_len,
-                    "num_classes": args.data.num_classes,
-                    "num_diff_classes": args.data.num_diff_classes,
-                    "max_difficulty": args.data.max_diff,
-                    "class_dropout_prob": args.data.class_dropout_prob,
-                    "diff_dropout_prob": args.data.diff_dropout_prob,
-                    "spectrogram": args.model.spectrogram,
-                    "current_train_step": shared.current_train_step,
-                    "current_epoch": shared.current_epoch,
-                    "current_loss": shared.current_loss if np.isfinite(shared.current_loss) else None,
-                },
-            )
+            if _get_wandb_tracker(accelerator, args) is not None:
+                art = wandb.Artifact(
+                    f"osuT5-{wandb.run.id}",
+                    type="model",
+                    metadata={
+                        "format": "accelerate",
+                        "src_seq_len": args.data.src_seq_len,
+                        "tgt_seq_len": args.data.tgt_seq_len,
+                        "num_classes": args.data.num_classes,
+                        "num_diff_classes": args.data.num_diff_classes,
+                        "max_difficulty": args.data.max_diff,
+                        "class_dropout_prob": args.data.class_dropout_prob,
+                        "diff_dropout_prob": args.data.diff_dropout_prob,
+                        "spectrogram": args.model.spectrogram,
+                        "current_train_step": shared.current_train_step,
+                        "current_epoch": shared.current_epoch,
+                        "current_loss": shared.current_loss if np.isfinite(shared.current_loss) else None,
+                    },
+                )
 
-            # Iterate over all files in the output_dir and subfolders and add them to the artifact
-            for root, _, files in os.walk(output_dir):
-                for file in files:
-                    file_path = os.path.join(root, file)
-                    artifact_path = os.path.relpath(file_path, str(output_dir))
-                    art.add_file(file_path, artifact_path)
+                # Iterate over all files in the output_dir and subfolders and add them to the artifact
+                for root, _, files in os.walk(output_dir):
+                    for file in files:
+                        file_path = os.path.join(root, file)
+                        artifact_path = os.path.relpath(file_path, str(output_dir))
+                        art.add_file(file_path, artifact_path)
 
-            wandb.log_artifact(art, aliases=["best"] if is_best else None)
-            logger.info(f"Logged checkpoint to wandb: {art.name}")
+                wandb.log_artifact(art, aliases=["best"] if is_best else None)
+                logger.info(f"Logged checkpoint to wandb: {art.name}")
 
-        return output_dir
+            return output_dir
+        finally:
+            # Every rank waits for main-rank export and optional artifact work,
+            # including disabled/missing tracker paths and export failures.
+            accelerator.wait_for_everyone()
 
     return None
 
@@ -446,13 +469,14 @@ def train(
         step=shared.current_train_step,
         total_steps=args.optim.total_steps,
         epoch=shared.current_epoch,
+        metrics={"loss": shared.current_loss} if np.isfinite(shared.current_loss) else None,
     )
 
+    # Accelerate's prepared optimizer suppresses per-microbatch zero_grad while
+    # accumulating. Initialize once and retain pending gradients across epochs.
+    optimizer.zero_grad(set_to_none=True)
     stop_requested = False
     while not stop_requested and shared.current_train_step <= args.optim.total_steps:
-        # In case there is a remainder from previous epoch, we need to reset the optimizer
-        optimizer.zero_grad(set_to_none=True)
-
         accelerator.print(f"Epoch {shared.current_epoch}")
         epoch_batches = 0
 
@@ -481,26 +505,27 @@ def train(
                 if accelerator.sync_gradients:
                     maybe_logging(model, accelerator, optimizer, train_averager, args, shared, events=events)
                     maybe_eval(model, accelerator, test_dataloader, tokenizer, args, shared, events=events)
-                    maybe_save_checkpoint(model, accelerator, args, shared, events=events)
+                    maybe_save_checkpoint(model, accelerator, args, shared, events=events, tokenizer=tokenizer)
 
                     shared.current_train_step += 1
 
-                    # Reduce the live request so every distributed rank takes
-                    # the same branch even if they observe the shared file a
-                    # moment apart.
-                    stop_flag = accelerator.reduce(
-                        torch.tensor(int(is_stop_requested()), dtype=torch.int32, device=accelerator.device),
-                        reduction="sum",
+                # Poll on every microbatch, including no_sync accumulation.
+                # Reduce before branching so ranks observing the request at
+                # different times still leave the loop together.
+                stop_flag = accelerator.reduce(
+                    torch.tensor(int(is_stop_requested()), dtype=torch.int32, device=accelerator.device),
+                    reduction="sum",
+                )
+                if stop_flag.item() > 0:
+                    stop_requested = True
+                    events.emit(
+                        "stop_requested",
+                        step=shared.current_train_step,
+                        total_steps=args.optim.total_steps,
+                        epoch=shared.current_epoch,
+                        metrics={"loss": loss.detach()},
                     )
-                    if stop_flag.item() > 0:
-                        stop_requested = True
-                        events.emit(
-                            "stop_requested",
-                            step=shared.current_train_step,
-                            total_steps=args.optim.total_steps,
-                            epoch=shared.current_epoch,
-                        )
-                        break
+                    break
 
             if stop_requested:
                 break
@@ -525,7 +550,7 @@ def train(
         # LoRA export. Forced termination cannot reach this path and therefore
         # does not claim a clean cancellation or checkpoint.
         checkpoint_dir = maybe_save_checkpoint(
-            model, accelerator, args, shared, events=events, force=True, save_reason="stop")
+            model, accelerator, args, shared, events=events, force=True, save_reason="stop", tokenizer=tokenizer)
         lora_dir = checkpoint_dir / "lora" if args.enable_lora and checkpoint_dir is not None else None
         terminal_status = (
             "completed" if shared.current_train_step > args.optim.total_steps else "cancelled")
@@ -543,7 +568,8 @@ def train(
     checkpoint_dir = None
     if not (args.profile.do_profile and args.profile.early_stop):
         maybe_eval(model, accelerator, test_dataloader, tokenizer, args, shared, events=events)
-        checkpoint_dir = maybe_save_checkpoint(model, accelerator, args, shared, events=events, save_reason="final")
+        checkpoint_dir = maybe_save_checkpoint(
+            model, accelerator, args, shared, events=events, save_reason="final", tokenizer=tokenizer)
 
     accelerator.end_training()
     events.emit_terminal(
@@ -578,8 +604,7 @@ def train_profiling(
 
     def on_trace_ready(trace):
         tensorboard_trace_handler(trace)
-        wandb_tracker = accelerator.get_tracker("wandb")
-        if wandb_tracker is not None:
+        if _get_wandb_tracker(accelerator, args) is not None:
             wandb.save(glob.glob(f"./profiler_logs/*.pt.trace.json")[0], base_path="profiler_logs")
 
     with torch.profiler.profile(

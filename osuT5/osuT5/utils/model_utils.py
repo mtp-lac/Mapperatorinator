@@ -151,19 +151,42 @@ def _normalize_ckpt_subfolders(ckpt_subfolders: list[str] | None) -> list[str] |
     return sorted({_normalize_ckpt_subfolder(ckpt_subfolder) for ckpt_subfolder in ckpt_subfolders})
 
 
-def get_lora_checkpoint_metadata(args: TrainConfig) -> dict:
-    return {
+def get_lora_checkpoint_metadata(args: TrainConfig, tokenizer: Tokenizer | None = None) -> dict:
+    metadata = {
         "format_version": 1,
         "ckpt_subfolders": _normalize_ckpt_subfolders(args.lora_metadata.ckpt_subfolders),
     }
+    if (
+        tokenizer is not None
+        and getattr(args.data, "dataset_type", None) == "mmrs"
+        and getattr(args.data, "descriptor_source", None) == "user_tags"
+        and getattr(args.data, "add_descriptors", False)
+        and EventType.DESCRIPTOR in getattr(tokenizer, "event_range", {})
+    ):
+        metadata["descriptor_idx"] = {
+            str(name): int(index)
+            for name, index in sorted(tokenizer.descriptor_idx.items())
+        }
+        metadata["tag_id_to_descriptor_idx"] = {
+            str(int(tag_id)): int(index)
+            for tag_id, index in sorted(
+                tokenizer.tag_id_to_descriptor_idx.items(),
+                key=lambda item: int(item[0]),
+            )
+        }
+    return metadata
 
 
-def save_lora_checkpoint_metadata(output_dir: str | Path, args: TrainConfig) -> Path:
+def save_lora_checkpoint_metadata(
+        output_dir: str | Path,
+        args: TrainConfig,
+        tokenizer: Tokenizer | None = None,
+) -> Path:
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     metadata_path = output_dir / LORA_METADATA_FILENAME
     with metadata_path.open("w", encoding="utf-8") as f:
-        json.dump(get_lora_checkpoint_metadata(args), f, indent=2, sort_keys=True)
+        json.dump(get_lora_checkpoint_metadata(args, tokenizer=tokenizer), f, indent=2, sort_keys=True)
         f.write("\n")
     return metadata_path
 
@@ -207,6 +230,42 @@ def load_lora_checkpoint_metadata(lora_path: str | Path | None) -> dict | None:
         metadata["ckpt_subfolders"] = _normalize_ckpt_subfolders(ckpt_subfolders)
     else:
         metadata["ckpt_subfolders"] = None
+
+    descriptor_idx = metadata.get("descriptor_idx")
+    if descriptor_idx is not None:
+        if (
+            not isinstance(descriptor_idx, dict)
+            or not all(
+                isinstance(k, str) and k and isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                for k, v in descriptor_idx.items()
+            )
+        ):
+            print(f"Warning: Invalid LoRA descriptor_idx metadata in {metadata_path}")
+            metadata.pop("descriptor_idx", None)
+
+    tag_id_map = metadata.get("tag_id_to_descriptor_idx")
+    if tag_id_map is not None:
+        normalized_tags = {}
+        valid_tags = isinstance(tag_id_map, dict)
+        if valid_tags:
+            for raw_k, v in tag_id_map.items():
+                if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                    valid_tags = False
+                    break
+                try:
+                    k_int = int(raw_k)
+                except (TypeError, ValueError):
+                    valid_tags = False
+                    break
+                if k_int < 0:
+                    valid_tags = False
+                    break
+                normalized_tags[k_int] = v
+        if valid_tags:
+            metadata["tag_id_to_descriptor_idx"] = normalized_tags
+        else:
+            print(f"Warning: Invalid LoRA tag_id_to_descriptor_idx metadata in {metadata_path}")
+            metadata.pop("tag_id_to_descriptor_idx", None)
 
     return metadata
 
@@ -348,7 +407,7 @@ def load_model_loaders(
     if requested_source and requested_source != resolved_source:
         print(f"Using gamemode-specific model checkpoint: {resolved_source}")
 
-    lora_path, _ = resolve_compatible_lora_path(
+    lora_path, lora_metadata = resolve_compatible_lora_path(
         lora_path,
         ckpt_subfolder=get_model_checkpoint_subfolder(ckpt_path, ckpt_subfolder),
     )
@@ -365,6 +424,14 @@ def load_model_loaders(
             tokenizer_state = torch.load(ckpt_path / "custom_checkpoint_0.pkl", pickle_module=pickle_module, weights_only=False)
             tokenizer = Tokenizer()
             tokenizer.load_state_dict(tokenizer_state)
+        if lora_path is not None and lora_metadata is not None:
+            tokenizer.apply_lora_descriptor_metadata(lora_metadata)
+        if (ckpt_path and not eval_mode and not getattr(t5_args, "checkpoint_path", None)
+                and t5_args.data.dataset_type == "mmrs"):
+            tokenizer.refresh_mmrs_mappers(t5_args)
+            if (t5_args.data.descriptor_source == "user_tags"
+                    and t5_args.data.add_descriptors):
+                tokenizer.refresh_user_tag_descriptors(t5_args)
         return tokenizer
 
     tokenizer = tokenizer_loader()
@@ -616,12 +683,12 @@ def worker_init_fn(worker_id: int) -> None:
     dataset = worker_info.dataset  # the dataset copy in this worker process
     overall_start = dataset.start
     overall_end = dataset.end
-    # configure the dataset to only process the split workload
-    per_worker = int(
-        np.ceil((overall_end - overall_start) / float(worker_info.num_workers)),
-    )
-    dataset.start = overall_start + worker_id * per_worker
-    dataset.end = min(dataset.start + per_worker, overall_end)
+    # Partition with proportional floor boundaries so small splits never
+    # assign start > end to trailing workers.
+    total = max(0, overall_end - overall_start)
+    num_workers = worker_info.num_workers
+    dataset.start = overall_start + (worker_id * total) // num_workers
+    dataset.end = overall_start + ((worker_id + 1) * total) // num_workers
 
 
 class TokenBalancedBatcher(torch.utils.data.IterableDataset):

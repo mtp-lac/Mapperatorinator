@@ -5,26 +5,26 @@
     <div>
       <div align="center">
         <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=en">English</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=zh-CN">简体中文</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=zh-TW">繁體中文</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=ja">日本語</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=ko">한국어</a>
+        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=zh-CN">简体中斁E/a>
+        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=zh-TW">繁E��中斁E/a>
+        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=ja">日本誁E/a>
+        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=ko">���국�E�</a>
         | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=hi">हिन्दी</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=th">ไทย</a>
+        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=th">แE��ย</a>
         | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=fr">Français</a>
         | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=de">Deutsch</a>
         | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=es">Español</a>
         | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=it">Italiano</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=ru">Русский</a>
+        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=ru">РусE�E�ий</a>
         | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=pt">Português</a>
         | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=nl">Nederlands</a>
         | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=pl">Polski</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=ar">العربية</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=fa">فارسی</a>
+        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=ar">افE�ربية</a>
+        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=fa">فE�رسہE/a>
         | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=tr">Türkçe</a>
         | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=vi">Tiếng Việt</a>
         | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=id">Bahasa Indonesia</a>
-        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=as">অসমীয়া</
+        | <a href="https://openaitx.github.io/view.html?user=OliBomby&project=Mapperatorinator&lang=as">ঁE��মীয়া</
       </div>
     </div>
   </details>
@@ -98,7 +98,7 @@ python desktop-ui.py
 On Windows, you can also double-click `desktop-ui.bat`. It uses `.venv` if present, otherwise the `python` on your PATH. Linux and macOS users can run `python desktop-ui.py` from their activated environment. No local web server is needed.
 
 - **Generation:** Browse for or drag in an audio file or reference `.osu` file. Choose the model, game mode, star rating, and style year. Leave output blank to save beside the reference or audio file. A reference can supply audio and metadata; **Fill fields from reference** copies its available values into the form.
-- **Metadata and Style:** Edit song information and difficulty settings, and optionally choose a local LoRA adapter. Descriptors appear in grouped cards matching the Web UI's catalog for the selected model and game mode. Click a checkbox or press Space to cycle **Disabled → Encourage (+) → Discourage (−) → Disabled**. Disabled descriptors are omitted from generation. V30 has no descriptors; V28/V29/V31 use OMDB descriptors, while V32/V32-mini use ruleset-filtered user tags. Hidden selections are remembered when switching models or modes, but only currently available descriptors are exported or submitted. Search filters the cards without changing selections. Negative guidance requires a guidance scale above 1 and equal Encourage and Discourage counts when Discourage selections are present.
+- **Metadata and Style:** Edit song information and difficulty settings, and optionally choose a LoRA adapter directory or Hugging Face adapter repo ID. Descriptors appear in grouped cards matching the Web UI's catalog for the selected model and game mode. Click a checkbox or press Space to cycle **Disabled ↁEEncourage (+) ↁEDiscourage (∁E ↁEDisabled**. Disabled descriptors are omitted from generation. V30 has no descriptors; V28/V29/V31 use OMDB descriptors, while V32/V32-mini use ruleset-filtered user tags. Hidden selections are remembered when switching models or modes, but only currently available descriptors are exported or submitted. Search filters the cards without changing selections. Negative guidance requires a guidance scale above 1 and equal Encourage and Discourage counts when Discourage selections are present.
 - **Advanced:** Set the seed, sampling controls, generation range, device, and precision. Blank optional fields inherit reference values or backend defaults.
 - **Generate:** Click **Generate beatmap** (`Ctrl+Enter`) and follow the activity panel. **Cancel** stops the worker. The app runs one generation at a time and keeps the loaded model in memory for 5 minutes of inactivity so subsequent runs with new inference settings skip reloading; switching to a different model unloads the previous one immediately, and closing the app releases all model memory. The first run may download weights.
 - **Settings:** Import and export JSON settings, including exports from the Web UI. The app remembers settings and window size using the operating system's application settings storage. Generation logs are saved under the operating system's application data directory; **Open log** opens the current run's file.
@@ -107,7 +107,7 @@ Selecting **Overwrite reference file** requires merge mode and prompts for confi
 
 The desktop window can open without loading PyTorch; generation still requires the full inference environment, audio dependencies, and model access described above.
 
-The desktop app also includes a **Training** workspace for LoRA fine-tuning — dataset building from local osu! sources, Hydra configuration editing, Docker/local runtimes, and live run monitoring. See [TRAINING_GUI.md](TRAINING_GUI.md).
+The desktop app also includes a **Training** workspace for LoRA fine-tuning  Edataset building from local osu! sources, Hydra configuration editing, Docker/local runtimes, and live run monitoring. See [TRAINING_GUI.md](docs/training/TRAINING_GUI.md).
 
 ## Web GUI
 
@@ -410,8 +410,9 @@ Important LoRA parameters to consider:
 - `enable_lora`: Whether to use LoRA or full model fine-tuning.
 - `lora_metadata.ckpt_subfolders`: Which checkpoint subfolder(s) the LoRA can be applied to during inference, e.g. `["gamemode=0"]` or `["", "gamemode=0"]`. If omitted or left `null`, the LoRA is always allowed to load.
 
-During inference, you can specify the LoRA weights to use with the `lora_path` argument.
-This can be a local path or a Hugging Face repo.
+During inference, set `lora_path` to the adapter directory (for example, `<run output>/checkpoints/checkpoint_100/lora`) or a Hugging Face adapter repo ID such as `owner/adapter-repo`.
+The directory must contain `adapter_config.json` and adapter weights (`adapter_model.safetensors` or `adapter_model.bin`); a standalone weights file or the parent Accelerate checkpoint directory is not a complete adapter. The desktop app normalizes a selected local weights file to its containing adapter directory.
+The Training monitor prefers the saved adapter path and maps container paths to host paths when a mount is available. For an unmapped container or remote run, copy the entire adapter directory to the inference machine first, or use an adapter repo ID.
 The training checkpoint writes a `mapperatorinator_lora_metadata.json` file into the LoRA folder, and inference reads it to skip incompatible LoRAs automatically when the current model checkpoint subfolder does not match.
 
 ## See also

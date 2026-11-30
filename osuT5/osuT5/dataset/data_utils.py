@@ -267,8 +267,12 @@ def filter_mmrs_metadata(
     """
     if start is not None and end is not None:
         first_level_labels = df.index.get_level_values(0).unique()
-        start_label = first_level_labels[start]
-        end_label = first_level_labels[end - 1]
+        clamped_start = max(0, start)
+        clamped_end = min(end, len(first_level_labels))
+        if clamped_start >= clamped_end:
+            return df.iloc[0:0]
+        start_label = first_level_labels[clamped_start]
+        end_label = first_level_labels[clamped_end - 1]
         df = df.loc[start_label:end_label]
 
     if subset_ids is not None:

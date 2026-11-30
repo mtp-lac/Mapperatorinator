@@ -1,10 +1,13 @@
 """Subprocess entry point for GUI-managed LoRA training runs."""
 
 import argparse
+from contextlib import contextmanager, redirect_stdout, redirect_stderr
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import sys
 import traceback
 
@@ -22,9 +25,85 @@ EVENT_PREFIX = "MAPPERATORINATOR_TRAIN_EVENT "
 RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 
 
+class _BestEffortTee:
+    """Keep target logs while treating a detached Docker stream as optional."""
+
+    def __init__(self, log, stream):
+        self.log, self.stream = log, stream
+
+    def write(self, text):
+        self.log.write(text)
+        stream = self.stream
+        if stream is not None:
+            try:
+                stream.write(text)
+            except (OSError, ValueError):
+                self.stream = None
+        return len(text)
+
+    def flush(self):
+        self.log.flush()
+        stream = self.stream
+        if stream is not None:
+            try:
+                stream.flush()
+            except (OSError, ValueError):
+                self.stream = None
+
+    def __getattr__(self, name):
+        return getattr(self.log, name)
+
+
+@contextmanager
+def _worker_logs(run_dir):
+    with (run_dir / "worker.log").open("a", encoding="utf-8", buffering=1) as log:
+        tees, copies = [], []
+        try:
+            for stream, fd in ((sys.stdout, 1), (sys.stderr, 2)):
+                forward = stream
+                try:
+                    stream_fd = stream.fileno()
+                except (AttributeError, OSError, ValueError):
+                    stream_fd = None
+                if stream_fd == fd:
+                    # Native libraries/subprocesses also inherit safe target
+                    # descriptors. Python output is additionally forwarded to
+                    # a duplicate of the attached Docker pipe while it lasts.
+                    try:
+                        stream.flush()
+                    except OSError:
+                        pass
+                    forward = os.fdopen(os.dup(fd), "w", encoding="utf-8", errors="replace", buffering=1)
+                    os.dup2(log.fileno(), fd)
+                    copies.append((fd, forward))
+                tees.append(_BestEffortTee(log, forward))
+            with redirect_stdout(tees[0]), redirect_stderr(tees[1]):
+                yield
+        finally:
+            for fd, forward in copies:
+                # Leave a broken original descriptor pointing at the log;
+                # interpreter shutdown must not retry flushing a dead pipe.
+                if any(tee.stream is forward for tee in tees):
+                    os.dup2(forward.fileno(), fd)
+                try:
+                    forward.close()
+                except OSError:
+                    pass
+
+
+def _print_traceback():
+    try:
+        traceback.print_exc()
+    except (OSError, ValueError):
+        pass
+
+
 def emit(event, **values):
     payload = {"event": event, **values}
-    print(EVENT_PREFIX + json.dumps(payload, ensure_ascii=False, default=str), flush=True)
+    try:
+        print(EVENT_PREFIX + json.dumps(payload, ensure_ascii=False, default=str), flush=True)
+    except (OSError, ValueError):
+        pass
 
 
 def _write_status(path, status, run_id, **details):
@@ -53,8 +132,16 @@ def _absolute_or_repo_path(value):
     path = Path(str(value)).expanduser()
     if path.is_absolute():
         return str(path)
+    # Presets predate the desktop worker and are relative to Hydra's
+    # logs/<date>/<time> cwd. Resolve that explicit prefix against the repo,
+    # independently of the desktop run directory's depth.
+    if path.parts[:3] == ("..", "..", ".."):
+        return str(REPOSITORY_ROOT.joinpath(*path.parts[3:]).resolve())
     repo_candidate = (REPOSITORY_ROOT / path).resolve()
-    return str(repo_candidate) if repo_candidate.exists() else str(value)
+    if repo_candidate.exists() or str(value).startswith(("./", "../", ".\\", "..\\")):
+        return str(repo_candidate)
+    # A missing owner/repository may be a Hugging Face identifier.
+    return str(value)
 
 
 def _request_dataset_path(request):
@@ -162,7 +249,7 @@ def run(request_path, run_id):
     try:
         request = _load_request(request_path)
     except Exception as exc:
-        traceback.print_exc()
+        _print_traceback()
         emit("failed", run_id=run_id, error=str(exc))
         return 1
 
@@ -170,10 +257,23 @@ def run(request_path, run_id):
     try:
         run_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        traceback.print_exc()
+        _print_traceback()
         emit("failed", run_id=run_id, run_dir=str(run_dir), error=str(exc))
         return 1
 
+    with _worker_logs(run_dir):
+        return _run_training(request, run_id, run_dir)
+
+
+def _detach_session():
+    if os.name == "posix":
+        # runc may have already made this worker a session/group leader.
+        if os.getpgrp() != os.getpid():
+            os.setsid()
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+
+def _run_training(request, run_id, run_dir):
     pid_path = run_dir / f".{run_id}.pid"
     stop_path = run_dir / f".{run_id}.stop"
     status_path = run_dir / f".{run_id}.status.json"
@@ -183,10 +283,9 @@ def run(request_path, run_id):
     os.environ["TORII_TRAIN_STATUS_FILE"] = str(status_path)
     os.environ.setdefault("PYTHONUNBUFFERED", "1")
     try:
-        if os.name == "posix":
-            # The local job controller can force-stop this run-owned process
-            # group without signalling unrelated training jobs.
-            os.setsid()
+        _detach_session()
+        started_at = datetime.now(timezone.utc).isoformat()
+        _write_status(status_path, "running", run_id, started_at=started_at, run_dir=str(run_dir))
         request["run_id"] = run_id
         requested_wandb_mode = request.get("wandb_mode")
         if requested_wandb_mode is not None:
@@ -198,7 +297,7 @@ def run(request_path, run_id):
         # cwd, so even later training errors leave a reproducible config record.
         OmegaConf.save(config, run_dir / "resolved-config.yaml", resolve=True)
         os.chdir(run_dir)
-        emit("started", run_id=run_id, run_dir=str(run_dir))
+        emit("started", run_id=run_id, run_dir=str(run_dir), started_at=started_at)
         outcome = trainer.run_training(OmegaConf.to_object(config))
         # The trainer's terminal outcome is authoritative. A stop file can be
         # created just as a run finishes, and must not relabel a completed run.
@@ -207,11 +306,11 @@ def run(request_path, run_id):
         emit(status, run_id=run_id, run_dir=str(run_dir))
         return 0
     except BaseException as exc:
-        traceback.print_exc()
         try:
             _write_status(status_path, "failed", run_id, error=str(exc))
         except OSError:
             pass
+        _print_traceback()
         emit("failed", run_id=run_id, run_dir=str(run_dir), error=str(exc))
         return 1
     finally:

@@ -1,6 +1,10 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+from desktop import training_core
+from desktop.core import ROOT
 
 from desktop.training_core import (
     TRAINING_DEFAULTS,
@@ -55,7 +59,7 @@ class TrainingCoreTests(unittest.TestCase):
             "dataset_path": "/dataset",
             "config_yaml": "",
         })
-        with self.assertRaisesRegex(ValueError, "enable_lora: true"):
+        with self.assertRaisesRegex(ValueError, "available training preset"):
             validate_training_settings(settings, check_paths=False)
 
     def test_model_and_mixed_precision_are_validated_as_separate_fields(self):
@@ -81,6 +85,76 @@ class TrainingCoreTests(unittest.TestCase):
             })
             with self.subTest(config=config_yaml), self.assertRaisesRegex(ValueError, message):
                 validate_training_settings(settings, check_paths=False)
+
+    def test_presets_filter_effective_lora_inheritance(self):
+        presets = list_training_presets()
+        self.assertIn("lora", presets)
+        self.assertIn("Mattay", presets)
+        for name in ("default", "v28", "v29", "v30", "v31", "v32", "v32-mini", "v32_ft", "v32-mini_ft"):
+            self.assertNotIn(name, presets)
+        with tempfile.TemporaryDirectory() as directory:
+            config_dir = Path(directory, "configs", "train")
+            config_dir.mkdir(parents=True)
+            for name, text in {
+                "base_lora": "enable_lora: true\n",
+                "inherited": "defaults: [base_lora, _self_]\noptim: {batch_size: 16}\n",
+                "disabled": "defaults: [base_lora, _self_]\nenable_lora: false\n",
+                "plain": "enable_lora: false\n",
+            }.items():
+                (config_dir / f"{name}.yaml").write_text(text, encoding="utf-8")
+            with patch.object(training_core, "ROOT", Path(directory)):
+                self.assertEqual(list_training_presets(), ["base_lora", "inherited"])
+
+    def test_partial_yaml_is_validated_over_all_inherited_preset_values(self):
+        cases = (
+            ("optim: {batch_size: 10}\n", "divisible by optim.grad_acc"),
+            ("eval: {every_steps: 11}\n", "divisible by logging.every_steps"),
+            ("logging: {every_steps: 3000}\n", "divisible by logging.every_steps"),
+        )
+        for text, message in cases:
+            with self.subTest(config=text), self.assertRaisesRegex(ValueError, message):
+                validate_training_settings({"dataset_path": "/dataset", "config_yaml": text}, check_paths=False)
+        result = validate_training_settings({"dataset_path": "/dataset", "config_yaml": "optim: {batch_size: 64}\n"}, check_paths=False)
+        self.assertEqual(result["derived"]["microbatch"], 4)
+        # The worker still receives only editor overrides; Hydra composes the preset.
+        self.assertEqual(result["config"], {"optim": {"batch_size": 64}})
+
+    def test_numeric_training_fields_reject_nonfinite_and_invalid_bounds(self):
+        cases = {
+            "optim.base_lr": [".nan", ".inf", "-.inf", "0", "-1", "true", "null"],
+            "lora.r": [".inf", "0", "-1", "1.5", "true", "null"],
+            "lora.lora_alpha": [".nan", ".inf", "0", "-1", "true", "null"],
+            "lora.lora_dropout": [".nan", ".inf", "-0.1", "1.1", "true", "null"],
+        }
+        for field, values in cases.items():
+            section, key = field.split(".")
+            for value in values:
+                text = f"{section}: {{{key}: {value}}}\n"
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, field):
+                    validate_training_settings({"dataset_path": "/dataset", "config_yaml": text}, check_paths=False)
+        for value in (0, 1):
+            validate_training_settings({"dataset_path": "/dataset", "config_yaml": f"lora: {{lora_dropout: {value}}}\n"}, check_paths=False)
+
+    def test_invalid_sections_cannot_discard_inherited_validation_constraints(self):
+        for section in ("optim", "lora", "logging", "eval", "checkpoint", "dataloader", "data"):
+            for value in ("null", "false", "[]", "text"):
+                with self.subTest(section=section, value=value), self.assertRaisesRegex(ValueError, "YAML mapping"):
+                    validate_training_settings({"dataset_path": "/dataset", "config_yaml": f"{section}: {value}\n"}, check_paths=False)
+
+    def test_compose_preflight_rejects_unmapped_host_dataset_before_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = {"backend": "docker_compose", "dataset_path": directory}
+            with self.assertRaisesRegex(ValueError, "No path mapping covers"):
+                validate_training_settings(settings, check_paths=False)
+        settings = {"backend": "docker_compose", "dataset_path": str(ROOT / "datasets" / "custom")}
+        validate_training_settings(settings, check_paths=False)
+        # Explicit target data does not require a host mount.
+        validate_training_settings({**settings, "target_dataset_path": "/data/ready"}, check_paths=False)
+
+    def test_default_import_status_survives_generic_lora_status_filter(self):
+        self.assertEqual(TRAINING_DEFAULTS["status"], "ranked")
+        generic_lora = training_core._training_preset_config("lora")
+        self.assertIn(1, generic_lora["data"]["ranked_statuses"])
 
     def test_target_path_defaults_are_separate_from_local_run_output(self):
         self.assertEqual(TRAINING_DEFAULTS["target_dataset_path"], "")

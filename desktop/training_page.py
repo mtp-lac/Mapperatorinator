@@ -1,5 +1,9 @@
 """Training-only workspace widgets; inference settings stay in desktop.app."""
 
+from copy import deepcopy
+from datetime import datetime, timezone
+import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -10,6 +14,7 @@ from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
@@ -25,6 +30,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from desktop.core import ROOT
 from desktop.training_core import (
     TRAINING_DEFAULTS,
     list_training_presets,
@@ -33,6 +39,107 @@ from desktop.training_core import (
     parse_training_yaml,
     validate_training_settings,
 )
+
+
+def _load_offline_tags_metadata():
+    """Return the bundled tags_2026.json dictionary for offline UserTagOverrides, or None."""
+    tags_path = ROOT / "datasets" / "tags_2026.json"
+    try:
+        payload = json.loads(tags_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(payload, dict) and isinstance(payload.get("tags"), list) and payload["tags"]:
+        return payload
+    return None
+
+
+def _has_curated_tag_overrides(overrides) -> bool:
+    if not isinstance(overrides, dict):
+        return False
+    return any(
+        isinstance(patch, dict) and isinstance(patch.get("UserTagOverrides"), (list, tuple))
+        for patch in overrides.values()
+    )
+
+
+def _edit_yaml_field(text, path, value):
+    """Patch one form field using PyYAML source marks, leaving comments intact."""
+    # Aliases share source nodes; editing one could silently change other fields.
+    if any(isinstance(token, (yaml.tokens.AnchorToken, yaml.tokens.AliasToken))
+           for token in yaml.scan(text)):
+        raise ValueError("Edit YAML anchors and aliases directly in the YAML editor.")
+    node = yaml.compose(text)
+    for depth, name in enumerate(path):
+        if not isinstance(node, yaml.MappingNode):
+            raise ValueError(f"{'.'.join(path[:depth])} must be a YAML mapping")
+        matches = [(key, child) for key, child in node.value if key.value == name]
+        if len(matches) > 1 or any(key.tag == "tag:yaml.org,2002:merge" for key, _ in node.value):
+            raise ValueError("Edit duplicate or merged YAML keys directly in the YAML editor.")
+        if not matches:
+            if value is None:
+                return text
+            added = value
+            for key in reversed(path[depth + 1:]):
+                added = {key: added}
+            if node.flow_style:
+                entry = yaml.safe_dump({name: added}, default_flow_style=True, allow_unicode=True, width=10**9).strip()
+                offset = node.end_mark.index - 1
+                separator = ", " if node.value and not text[:offset].rstrip().endswith(",") else ""
+                return text[:offset] + separator + entry[1:-1] + text[offset:]
+            entry = yaml.safe_dump({name: added}, sort_keys=False, allow_unicode=True, width=10**9)
+            indent = node.value[0][0].start_mark.column if node.value else node.start_mark.column
+            entry = "".join(" " * indent + line if line.strip() else line for line in entry.splitlines(True))
+            offset = node.end_mark.index - node.end_mark.column
+            # If the mark follows a final scalar, insert after its line. If
+            # it points at an indented sibling, insert before that whole line.
+            if text[offset:node.end_mark.index].strip():
+                offset = node.end_mark.index
+            prefix = "\n" if offset and text[offset - 1] != "\n" else ""
+            return text[:offset] + prefix + entry + text[offset:]
+        key, child = matches[0]
+        if depth < len(path) - 1:
+            if isinstance(child, yaml.ScalarNode) and child.tag == "tag:yaml.org,2002:null":
+                if value is None:
+                    return text
+                added = value
+                for part in reversed(path[depth + 1:]):
+                    added = {part: added}
+                rendered = yaml.safe_dump(added, default_flow_style=True, allow_unicode=True, width=10**9).strip()
+                if text[child.start_mark.index - 1:child.start_mark.index] == ":":
+                    rendered = " " + rendered
+                return text[:child.start_mark.index] + rendered + text[child.end_mark.index:]
+            node = child
+            continue
+        if not isinstance(child, yaml.ScalarNode) or child.style in {"|", ">"}:
+            raise ValueError(f"Edit {'.'.join(path)} directly in the YAML editor.")
+        if value is None:
+            if node.flow_style:
+                index = next(i for i, pair in enumerate(node.value) if pair[0] is key)
+                lower, upper = child.end_mark.index, node.end_mark.index
+                if index + 1 < len(node.value):
+                    upper = node.value[index + 1][0].start_mark.index
+                elif index:
+                    lower, upper = node.value[index - 1][1].end_mark.index, key.start_mark.index
+                comma = next((token.start_mark.index for token in yaml.scan(text)
+                              if isinstance(token, yaml.tokens.FlowEntryToken)
+                              and lower <= token.start_mark.index < upper), None)
+                spans = [(key.start_mark.index, child.end_mark.index)]
+                if comma is not None:
+                    spans.append((comma, comma + 1))
+                # Remove only the separator and entry, retaining comments.
+                for start, end in sorted(spans, reverse=True):
+                    text = text[:start] + text[end:]
+                return text
+            # An emptied block mapping needs {} to keep inheriting preset keys.
+            replacement = "{}" if len(node.value) == 1 else ""
+            return text[:key.start_mark.index] + replacement + text[child.end_mark.index:]
+        rendered = yaml.safe_dump(value, default_flow_style=True, allow_unicode=True, width=10**9).strip()
+        if rendered.endswith("\n..."):
+            rendered = rendered[:-4]
+        if child.start_mark.index and text[child.start_mark.index - 1] == ":":
+            rendered = " " + rendered
+        return text[:child.start_mark.index] + rendered + text[child.end_mark.index:]
+    return text
 
 
 class TrainingPage(QWidget):
@@ -47,13 +154,20 @@ class TrainingPage(QWidget):
         self.job = TrainingJob(self)
         self.import_job = DatasetImportJob(self)
         self._inference_busy = False
+        self._stop_pending = False
+        self._latest_progress = {}
         self._started_at = None
+        self._picker_result = None
+        self._picker_dialog = None
+        from desktop.training_library import CatalogCache
+        self._catalog_cache = CatalogCache()
         self._build_ui()
         self.apply_settings(TRAINING_DEFAULTS)
         self.job.output.connect(self.log_view.appendPlainText)
         self.job.stage.connect(self.stage_label.setText)
         self.job.progress.connect(self._training_progress)
         self.job.finished.connect(self._training_finished)
+        self.job.stop_request_failed.connect(self._stop_request_failed)
         self.import_job.output.connect(self.log_view.appendPlainText)
         self.import_job.progress.connect(self._import_progress)
         self.import_job.completed.connect(self._import_completed)
@@ -76,17 +190,23 @@ class TrainingPage(QWidget):
         return self.job.running or self.import_job.running
 
     def shutdown(self):
+        dialog = self._picker_dialog
+        if dialog is not None:
+            dialog.shutdown()
         self.import_job.shutdown()
         self.job.shutdown()
 
     def recover(self, run_output=None):
         """Resume monitoring an unresolved container run after a desktop restart."""
         output_root = run_output or self.run_output.text().strip()
+        self._latest_progress = {}
         if not self.job.recover(output_root):
             return False
+        self._stop_pending = False
         self._started_at = time.monotonic()
         self.elapsed_label.setText("Elapsed 0:00")
         self.metrics_label.setText("Reconnected; checking training status…")
+        self.checkpoint_label.clear()
         self.progress_bar.setRange(0, 0)
         self.tabs.setCurrentIndex(self.monitor_index)
         self.target_label.setText(
@@ -94,6 +214,7 @@ class TrainingPage(QWidget):
         )
         self.open_run_button.setEnabled(bool(self.job.run_dir))
         self.open_log_button.setEnabled(bool(self.job.log_path))
+        self._training_progress(self._latest_progress)
         self.clock.start()
         self._refresh_activity()
         return True
@@ -194,6 +315,24 @@ class TrainingPage(QWidget):
         self.source_hint.setWordWrap(True)
         source_form.addRow("", self.source_hint)
         self.source_type.currentIndexChanged.connect(self._update_source_picker)
+
+        selection_row = QHBoxLayout()
+        self.choose_maps_button = QPushButton("Choose maps / collections…")
+        self.choose_maps_button.setToolTip(
+            "Scan the selected library, then pick individual difficulties, collections, "
+            "and community tag overrides for the import.")
+        self.choose_maps_button.clicked.connect(self._open_dataset_picker)
+        selection_row.addWidget(self.choose_maps_button)
+        self.clear_picker_button = QPushButton("Use whole source")
+        self.clear_picker_button.setToolTip("Forget the picked selection and import every map under the source again.")
+        self.clear_picker_button.clicked.connect(self._clear_picker_selection)
+        selection_row.addWidget(self.clear_picker_button)
+        selection_row.addStretch(1)
+        source_form.addRow("Map selection", selection_row)
+        self.picker_status = QLabel("Whole-source import: every difficulty found under the source is imported.")
+        self.picker_status.setObjectName("hint")
+        self.picker_status.setWordWrap(True)
+        source_form.addRow("", self.picker_status)
 
         dataset_form = self._form(layout)
         self.dataset_widget, self.dataset_path = self._path_row("Select MMRS dataset", folder=True)
@@ -424,18 +563,21 @@ class TrainingPage(QWidget):
         self.monitor_index = self.tabs.addTab(page, "Run monitor")
 
     def set_inference_busy(self, busy):
-        self._inference_busy = bool(busy)
+        busy = bool(busy)
+        if busy == self._inference_busy:
+            return
+        self._inference_busy = busy
         self._refresh_activity()
 
     def _refresh_activity(self):
         training = self.job.running
         importing = self.import_job.running
         self.start_button.setEnabled(not (training or importing or self._inference_busy))
-        self.import_button.setEnabled(not (training or importing))
+        self.import_button.setEnabled(not (training or importing or self._inference_busy))
         self.cancel_import_button.setVisible(importing)
-        self.stop_button.setEnabled(training)
+        self.stop_button.setEnabled(training and not self._stop_pending)
         self.force_button.setEnabled(training)
-        self.tabs.widget(0).setEnabled(not (training or importing))
+        self.tabs.widget(0).setEnabled(not (training or importing or self._inference_busy))
         self.tabs.widget(1).setEnabled(not training)
         self.tabs.widget(2).setEnabled(not training)
         self.activity_changed.emit()
@@ -444,6 +586,8 @@ class TrainingPage(QWidget):
         if self.running or self._inference_busy:
             self.validation_label.setText("Wait for the active job to finish before starting training.")
             return
+        self._stop_pending = False
+        self._latest_progress = {}
         self.log_view.clear()
         self.checkpoint_label.clear()
         self.metrics_label.setText("Preparing training environment…")
@@ -471,19 +615,35 @@ class TrainingPage(QWidget):
         self._refresh_activity()
 
     def _training_progress(self, event):
+        self._latest_progress = dict(event)
+        if event.get("started_at"):
+            try:
+                started = datetime.fromisoformat(str(event["started_at"]).replace("Z", "+00:00"))
+                if started.tzinfo is None:
+                    started = started.replace(tzinfo=timezone.utc)
+                elapsed = max(0, (datetime.now(timezone.utc) - started).total_seconds())
+                self._started_at = time.monotonic() - elapsed
+                self._tick()
+            except (ValueError, TypeError, OverflowError):
+                pass
         step, total = event.get("step"), event.get("total_steps")
-        if isinstance(step, (int, float)) and isinstance(total, (int, float)) and total > 0:
-            self.progress_bar.setRange(0, 100)
-            self.progress_bar.setValue(max(0, min(100, int(100 * step / total))))
-            text = f"Step {int(step)} / {int(total)}"
+        text = ""
+        if isinstance(step, (int, float)):
+            text = f"Step {int(step)}"
+            if isinstance(total, (int, float)) and total > 0:
+                self.progress_bar.setRange(0, 100)
+                self.progress_bar.setValue(max(0, min(100, int(100 * step / total))))
+                text += f" / {int(total)}"
             if event.get("epoch") is not None:
                 text += f" · Epoch {event['epoch']}"
-            metrics = event.get("metrics")
-            if isinstance(metrics, dict):
-                values = [f"{key}: {value:.6g}" if isinstance(value, (int, float)) else f"{key}: {value}"
-                          for key, value in metrics.items() if key != "step"]
-                if values:
-                    text += "\n" + " · ".join(values)
+        metrics = dict(event["metrics"]) if isinstance(event.get("metrics"), dict) else {}
+        if event.get("loss") is not None:
+            metrics.setdefault("train/loss", event["loss"])
+        values = [f"{key}: {value:.6g}" if isinstance(value, (int, float)) else f"{key}: {value}"
+                  for key, value in metrics.items() if key != "step"]
+        if values:
+            text += ("\n" if text else "") + " · ".join(values)
+        if text:
             self.metrics_label.setText(text)
         checkpoint = event.get("lora_path") or event.get("checkpoint_path")
         if checkpoint:
@@ -494,6 +654,7 @@ class TrainingPage(QWidget):
             )
 
     def _training_finished(self, status, message):
+        self._stop_pending = False
         self.clock.stop()
         self._tick()
         self.stage_label.setText({"completed": "Complete", "cancelled": "Cancelled", "failed": "Failed",
@@ -506,8 +667,15 @@ class TrainingPage(QWidget):
         self._refresh_activity()
 
     def _stop_training(self):
-        self.job.cancel()
+        self._stop_pending = True
         self.stop_button.setEnabled(False)
+        self.job.cancel()
+
+    def _stop_request_failed(self, message):
+        self._stop_pending = False
+        self.validation_label.setText(message)
+        self.log_view.appendPlainText(message)
+        self._refresh_activity()
 
     def _force_stop_training(self):
         answer = QMessageBox.warning(
@@ -520,8 +688,8 @@ class TrainingPage(QWidget):
             self.job.cancel(force=True)
 
     def start_import(self, request):
-        if self.running:
-            self.validation_label.setText("Wait for the active training or import job to finish.")
+        if self.running or self._inference_busy:
+            self.validation_label.setText("Wait for the active job to finish before importing a dataset.")
             return
         try:
             self.import_job.start(request)
@@ -574,13 +742,98 @@ class TrainingPage(QWidget):
             self.source_hint.setText("Archives are validated and extracted into a temporary folder before MMRS conversion.")
         elif source_type == "lazer":
             self.source_path_widget.findChild(QLineEdit).setPlaceholderText("Select the osu!lazer storage root")
-            self.source_hint.setText("The importer reads the lazer database and hash store without modifying them. If this storage version is unsupported, export beatmaps to .osz or a map folder.")
+            self.source_hint.setText("Close osu!lazer before scanning or importing; the importer snapshots client.realm read-only without modifying lazer files. Alternatively, export beatmaps via File > Export as .osz.")
         elif source_type == "stable":
             self.source_path_widget.findChild(QLineEdit).setPlaceholderText("Select osu!Stable installation or Songs folder")
             self.source_hint.setText("Scans ordinary .osu map files recursively under Songs; audio stays associated with each mapset.")
         else:
             self.source_path_widget.findChild(QLineEdit).setPlaceholderText("Select a mapset folder or folder tree")
             self.source_hint.setText("Prepared folders should contain .osu files and the matching audio referenced by AudioFilename.")
+
+    def _open_dataset_picker(self):
+        if self.running or self._inference_busy:
+            self.validation_label.setText("Wait for the active job to finish before selecting maps.")
+            return
+        dialog = self._picker_dialog
+        if dialog is not None:
+            dialog.show()
+            dialog.raise_()
+            dialog.activateWindow()
+            return
+        from desktop.dataset_picker import DatasetPickerDialog
+
+        source_type = self.source_type.currentData()
+        dialog = DatasetPickerDialog(
+            self,
+            initial_source_type=source_type if source_type in {"stable", "lazer", "map_folder"} else "stable",
+            initial_source_path=self.source_path.text().strip(),
+            dataset_output=self.dataset_path.text().strip(),
+            catalog_cache=self._catalog_cache,
+        )
+        self._picker_dialog = dialog
+        try:
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                self._apply_picker_result(dialog.picker_result())
+        finally:
+            dialog.shutdown()
+            dialog.deleteLater()
+            if self._picker_dialog is dialog:
+                self._picker_dialog = None
+            self._refresh_activity()
+
+    def _apply_picker_result(self, result):
+        """Store a picker selection as import request fields and sync the form."""
+        if not isinstance(result, dict):
+            return
+        count = result.get("map_count") or 0
+        if not count:
+            return
+        self._picker_result = result
+        self._select_data(self.source_type, result.get("source_type") or self.source_type.currentData())
+        self._set_text(self.source_path, str(result.get("source_path") or ""))
+        self._update_source_picker()
+        details = (f"Picker: {count} maps in {result.get('mapset_count', 0)} mapsets selected "
+                   f"from {result.get('source_path', '')}.")
+        tags_metadata = result.get("tags_metadata")
+        has_offline_overrides = (
+            not isinstance(tags_metadata, dict)
+            and _has_curated_tag_overrides(result.get("metadata_overrides"))
+        )
+        if isinstance(tags_metadata, dict):
+            details += f" Community tags prepared for {len(tags_metadata.get('beatmaps') or {})} maps."
+        elif has_offline_overrides:
+            details += " Offline manual tag overrides prepared."
+        self.picker_status.setText(details)
+        if isinstance(tags_metadata, dict) or has_offline_overrides:
+            self._apply_descriptor_config()
+
+    def _apply_descriptor_config(self):
+        """Point Hydra at the user-tag descriptors written by the importer.
+
+        Only called when the picker actually fetched community tags. The tags
+        path is an OmegaConf reference so it resolves both for local runs and
+        inside containers after the worker sets data.train_dataset_path.
+        """
+        text = self.config_editor.toPlainText()
+        try:
+            for path, value in (
+                (("data", "descriptor_source"), "user_tags"),
+                (("data", "tags_metadata_path"), "${data.train_dataset_path}/tags.json"),
+                (("data", "add_descriptors"), True),
+            ):
+                text = _edit_yaml_field(text, path, value)
+        except (ValueError, yaml.YAMLError) as exc:
+            self.validation_label.setText(f"Could not apply user_tags descriptor settings: {exc}")
+            return
+        self.config_editor.setPlainText(text)  # textChanged re-syncs the controls
+        self.picker_status.setText(
+            self.picker_status.text()
+            + " Training YAML now uses data.descriptor_source=user_tags with "
+              "${data.train_dataset_path}/tags.json.")
+
+    def _clear_picker_selection(self):
+        self._picker_result = None
+        self.picker_status.setText("Whole-source import: every difficulty found under the source is imported.")
 
     def _update_backend_fields(self):
         backend = self.backend.currentData()
@@ -602,13 +855,30 @@ class TrainingPage(QWidget):
         name = self.preset.currentData()
         if not name:
             return
+        previous = getattr(self, "_loaded_preset", None)
+        if previous and self.config_editor.toPlainText() != self._preset_yaml:
+            answer = QMessageBox.question(
+                self, "Discard custom training YAML?",
+                "Switching presets replaces your custom YAML, including form edits and comments. Discard these changes?",
+                QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if answer != QMessageBox.StandardButton.Discard:
+                self._select_data(self.preset, previous)
+                return
         try:
-            self.config_editor.blockSignals(True)
-            self.config_editor.setPlainText(load_training_preset(name))
-            self.config_editor.blockSignals(False)
-            self._sync_controls_from_yaml()
+            text = load_training_preset(name)
         except (OSError, ValueError) as exc:
+            if previous:
+                self._select_data(self.preset, previous)
             self.validation_label.setText(str(exc))
+            return
+        self._loaded_preset = name
+        self._preset_yaml = text
+        blocked = self.config_editor.blockSignals(True)
+        self.config_editor.setPlainText(text)
+        self.config_editor.blockSignals(blocked)
+        self._sync_controls_from_yaml()
 
     def _sync_controls_from_yaml(self):
         try:
@@ -643,12 +913,13 @@ class TrainingPage(QWidget):
         if index >= 0:
             self._select_data(self.precision, precision or "")
         self._update_microbatch()
+        self._yaml_control_values = self._control_values()
 
     @staticmethod
     def _set_text(widget, value):
-        widget.blockSignals(True)
+        blocked = widget.blockSignals(True)
         widget.setText("" if value is None else str(value))
-        widget.blockSignals(False)
+        widget.blockSignals(blocked)
 
     def _update_microbatch(self, *_):
         try:
@@ -666,60 +937,69 @@ class TrainingPage(QWidget):
         except (ValueError, TypeError) as exc:
             self.validation_label.setText(str(exc))
 
-    def _write_controls_to_yaml(self):
-        cfg = parse_training_yaml(self.config_editor.toPlainText())
-        for key in ("optim", "lora", "logging", "checkpoint", "dataloader", "data"):
-            if cfg.get(key) is None:
-                cfg[key] = {}
-            elif not isinstance(cfg[key], dict):
-                raise ValueError(f"{key} must be a YAML mapping")
-        optim = cfg["optim"]
-        lora = cfg["lora"]
-        self._assign_number(optim, "total_steps", self.total_steps.text(), int)
-        self._assign_number(optim, "batch_size", self.batch_size.text(), int)
-        self._assign_number(optim, "grad_acc", self.grad_acc.text(), int)
-        self._assign_number(optim, "base_lr", self.learning_rate.text(), float)
-        self._assign_number(lora, "r", self.lora_rank.text(), int)
-        self._assign_number(lora, "lora_alpha", self.lora_alpha.text(), float)
-        self._assign_number(lora, "lora_dropout", self.lora_dropout.text(), float)
-        if self.pretrained_path.text().strip():
-            cfg["pretrained_path"] = self.pretrained_path.text().strip()
-        else:
-            cfg.pop("pretrained_path", None)
-        if self.checkpoint_path.text().strip():
-            cfg["checkpoint_path"] = self.checkpoint_path.text().strip()
-        else:
-            cfg.pop("checkpoint_path", None)
-        for key, edit in self.split_fields.items():
-            self._assign_number(cfg["data"], key, edit.text(), int)
-        self._assign_number(cfg["checkpoint"], "every_steps", self.save_every.text(), int)
-        self._assign_number(cfg["dataloader"], "num_workers", self.num_workers.text(), int)
-        precision = self.precision.currentData()
-        if precision:
-            cfg["precision"] = precision
-        else:
-            cfg.pop("precision", None)
-        mixed_precision = self.mixed_precision.currentData()
-        if mixed_precision:
-            cfg["mixed_precision"] = mixed_precision
-        else:
-            cfg.pop("mixed_precision", None)
-        logging = cfg.setdefault("logging", {})
-        logging["mode"] = self.wandb_mode.currentData()
-        self.config_editor.blockSignals(True)
-        self.config_editor.setPlainText(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True))
-        self.config_editor.blockSignals(False)
-        return cfg
+    def _control_values(self):
+        fields = {
+            ("pretrained_path",): self.pretrained_path,
+            ("checkpoint_path",): self.checkpoint_path,
+            ("optim", "total_steps"): self.total_steps,
+            ("optim", "batch_size"): self.batch_size,
+            ("optim", "grad_acc"): self.grad_acc,
+            ("optim", "base_lr"): self.learning_rate,
+            ("lora", "r"): self.lora_rank,
+            ("lora", "lora_alpha"): self.lora_alpha,
+            ("lora", "lora_dropout"): self.lora_dropout,
+            ("checkpoint", "every_steps"): self.save_every,
+            ("dataloader", "num_workers"): self.num_workers,
+            **{("data", key): edit for key, edit in self.split_fields.items()},
+        }
+        values = {path: edit.text().strip() for path, edit in fields.items()}
+        values[("precision",)] = self.precision.currentData()
+        values[("mixed_precision",)] = self.mixed_precision.currentData()
+        if hasattr(self, "wandb_mode"):
+            values[("logging", "mode")] = self.wandb_mode.currentData()
+        return values
 
-    @staticmethod
-    def _assign_number(mapping, key, value, kind):
-        if not value.strip():
-            mapping.pop(key, None)
-            return
-        try:
-            mapping[key] = kind(value)
-        except (ValueError, TypeError):
-            raise ValueError(f"{key} must be a valid {kind.__name__}") from None
+    def _write_controls_to_yaml(self):
+        text = self.config_editor.toPlainText()
+        cfg = parse_training_yaml(text)
+        for key in ("optim", "lora", "logging", "checkpoint", "dataloader", "data"):
+            if cfg.get(key) is not None and not isinstance(cfg[key], dict):
+                raise ValueError(f"{key} must be a YAML mapping")
+        values = self._control_values()
+        previous = getattr(self, "_yaml_control_values", {})
+        expected = deepcopy(cfg)
+        float_fields = {"base_lr", "lora_alpha", "lora_dropout"}
+        for path, raw in values.items():
+            if previous.get(path) == raw:
+                continue
+            value = raw or None
+            if value is not None and len(path) == 2 and path[0] != "logging":
+                kind = float if path[-1] in float_fields else int
+                try:
+                    value = kind(value)
+                except (ValueError, TypeError):
+                    raise ValueError(f"{'.'.join(path)} must be a valid {kind.__name__}") from None
+            mapping = expected
+            for key in path[:-1]:
+                if mapping.get(key) is None:
+                    mapping[key] = {}
+                mapping = mapping[key]
+            if value is None:
+                mapping.pop(path[-1], None)
+            else:
+                mapping[path[-1]] = value
+            try:
+                text = _edit_yaml_field(text, path, value)
+            except yaml.YAMLError as exc:
+                raise ValueError("Could not safely update this YAML layout; edit the field in the YAML editor.") from exc
+        if parse_training_yaml(text) != expected:
+            raise ValueError("Could not safely update this YAML layout; edit the field in the YAML editor.")
+        if text != self.config_editor.toPlainText():
+            blocked = self.config_editor.blockSignals(True)
+            self.config_editor.setPlainText(text)
+            self.config_editor.blockSignals(blocked)
+        self._yaml_control_values = values
+        return expected
 
     def _load_yaml(self):
         path, _ = QFileDialog.getOpenFileName(self, "Load training YAML", str(Path.home()), "YAML (*.yaml *.yml)")
@@ -741,6 +1021,9 @@ class TrainingPage(QWidget):
                 self.validation_label.setText(f"Could not save training YAML: {exc}")
 
     def _request_import(self):
+        if self.running or self._inference_busy:
+            self.validation_label.setText("Wait for the active job to finish before importing a dataset.")
+            return
         request = {
             "source_type": self.source_type.currentData(),
             "source_path": self.source_path.text().strip(),
@@ -755,9 +1038,38 @@ class TrainingPage(QWidget):
         if not request["dataset_path"]:
             self.validation_label.setText("Choose an MMRS output folder first.")
             return
+        picker = self._picker_result
+        if picker:
+            try:
+                picked_source = Path(os.path.expandvars(str(picker.get("source_path") or ""))).expanduser().resolve()
+                current_source = Path(os.path.expandvars(request["source_path"])).expanduser().resolve()
+            except (OSError, RuntimeError, ValueError) as exc:
+                self.validation_label.setText(f"Could not resolve the selected source: {exc}")
+                return
+            if request["source_type"] != picker.get("source_type") or current_source != picked_source:
+                self.validation_label.setText(
+                    "The source changed after picking maps. Choose maps again or select Use whole source.")
+                return
+            for key in ("selected_paths", "selected_checksums"):
+                selected = picker.get(key)
+                if selected is not None:
+                    request[key] = [str(value) for value in selected]
+            overrides = picker.get("metadata_overrides")
+            request["metadata_overrides"] = dict(overrides) if isinstance(overrides, dict) else {}
+            if picker.get("tags_metadata"):
+                request["tags_metadata"] = picker["tags_metadata"]
+            elif _has_curated_tag_overrides(request["metadata_overrides"]):
+                existing_tags = Path(os.path.expandvars(request["dataset_path"])).expanduser() / "tags.json"
+                if not existing_tags.is_file():
+                    offline_tags = _load_offline_tags_metadata()
+                    if offline_tags is not None:
+                        request["tags_metadata"] = offline_tags
         self.import_requested.emit(request)
 
     def _request_training(self):
+        if self.running or self._inference_busy:
+            self.validation_label.setText("Wait for the active job to finish before starting training.")
+            return
         try:
             self._write_controls_to_yaml()
             settings = self.settings()
@@ -795,6 +1107,10 @@ class TrainingPage(QWidget):
 
     def apply_settings(self, data):
         values = load_training_settings(data)
+        preset = values["preset"]
+        if preset not in list_training_presets():
+            preset = TRAINING_DEFAULTS["preset"]
+        preset_yaml = load_training_preset(preset)
         self._select_data(self.backend, values["backend"])
         self._set_text(self.python_path, values["python_path"] or sys.executable)
         self._set_text(self.docker_context, values["docker_context"])
@@ -805,14 +1121,17 @@ class TrainingPage(QWidget):
         self._set_text(self.dataset_path, values["dataset_path"] or values["dataset_output"])
         self._set_text(self.run_output, values["run_output"])
         self._set_text(self.run_name, values.get("run_name", "lora-run"))
-        self._select_data(self.preset, values["preset"])
-        self.config_editor.setPlainText(values.get("config_yaml") or load_training_preset(values["preset"]))
+        self._select_data(self.preset, preset)
+        self._loaded_preset = preset
+        self._preset_yaml = preset_yaml
+        self._select_data(self.wandb_mode, values["wandb_mode"])
+        self.config_editor.setPlainText(values.get("config_yaml") or self._preset_yaml)
+        self._sync_controls_from_yaml()
         self._select_data(self.source_type, values["source_type"])
         self._set_text(self.source_path, values["source_path"])
         self._select_data(self.dataset_status, values["status"])
         self._set_text(self.mapper_id, values["mapper_id"])
         self._set_text(self.dataset_year, values["year"])
-        self._select_data(self.wandb_mode, values["wandb_mode"])
         self._update_source_picker()
         self._update_backend_fields()
 

@@ -231,7 +231,7 @@ class TrainingJobTests(unittest.TestCase):
         self.finish()
         self.assertTrue((self.job.run_dir / f".{self.job.run_id}.stop").is_file())
         self.assertEqual(self.results[0][0], "cancelled")
-        self.assertEqual(self.events[-1]["checkpoint_path"], "safe-checkpoint")
+        self.assertEqual(self.events[-1]["checkpoint_path"], str(self.job.run_dir / "safe-checkpoint"))
 
     def test_stop_does_not_auto_force_and_explicit_force_is_asynchronous(self):
         self.synthetic_worker("import json,sys,time; json.load(sys.stdin); print('ready',flush=True); time.sleep(60)")
@@ -391,6 +391,8 @@ class TrainingJobTests(unittest.TestCase):
             script = f"from pathlib import Path; Path({str(marker)!r}).touch()" if force else "print('stop requested')"
             return python_command(script)
         cancel = self.stack.enter_context(patch("desktop.training_jobs.backends.cancel_command", side_effect=command))
+        self.stack.enter_context(patch("desktop.training_jobs.backends.status_command", return_value=python_command(
+            "import json; print(json.dumps({'status':'cancelled','status_valid':True,'process_alive':False,'scan_complete':True}))")))
         self.job.start(self.settings(backend="docker_container", container_name="trainer", target_dataset_path="/datasets/ready"))
         self.assertTrue(wait_until(lambda: "ready" in self.outputs))
         self.job.cancel()
@@ -400,7 +402,7 @@ class TrainingJobTests(unittest.TestCase):
         self.job.cancel(force=True)
         self.finish()
         self.assertEqual(self.results[0][0], "cancelled")
-        self.assertEqual([call.kwargs["force"] for call in cancel.call_args_list], [False, True])
+        self.assertEqual([call.kwargs["force"] for call in cancel.call_args_list if "force" in call.kwargs], [False, True])
 
     def test_container_disconnect_keeps_busy_when_status_contact_is_lost(self):
         self.synthetic_worker("import json,sys; json.load(sys.stdin); print('connection lost'); sys.exit(9)")
@@ -475,8 +477,246 @@ class TrainingJobTests(unittest.TestCase):
             (run_dir / "status.json").write_text(json.dumps({"status": state, "run_id": "run-" + name}), encoding="utf-8")
         self.assertFalse(self.job.recover(output_root))
         self.assertFalse(self.job.running)
+    def test_checkpoint_paths_map_compose_mounts_and_prefer_lora_in_log(self):
+        self.stack.enter_context(patch.dict(os.environ, {"DATASETS_DIR": str(self.root)}))
+        self.synthetic_worker(
+            "import json,sys; r=json.load(sys.stdin); "
+            "print(json.dumps({'stage':'checkpoint','checkpoint_path':r['run_dir']+'/checkpoints/checkpoint_0',"
+            "'lora_path':'checkpoints/checkpoint_0/lora'}),flush=True); "
+            "print('MAPPERATORINATOR_TRAIN_EVENT {\"event\":\"completed\"}',flush=True)"
+        )
+        self.job.start(self.settings(backend="docker_compose"))
+        self.finish()
+        checkpoint = next(event for event in self.events if event.get("stage") == "checkpoint")
+        expected = self.job.run_dir / "checkpoints" / "checkpoint_0"
+        self.assertEqual(checkpoint["checkpoint_path"], str(expected))
+        self.assertEqual(checkpoint["lora_path"], str(expected / "lora"))
+        self.assertEqual(checkpoint["target_lora_path"], self.job.target_run_dir + "/checkpoints/checkpoint_0/lora")
+        self.assertIn("Checkpoint saved: " + str(expected / "lora"), self.outputs)
 
+    def test_remote_checkpoint_relative_paths_stay_target_visible(self):
+        self.synthetic_worker(
+            "import json,sys; json.load(sys.stdin); "
+            "print(json.dumps({'stage':'checkpoint','lora_path':'checkpoints/lora'}),flush=True); "
+            "print('MAPPERATORINATOR_TRAIN_EVENT {\"event\":\"completed\"}',flush=True)"
+        )
+        self.job.start(self.settings(backend="docker_remote", container_name="trainer", target_dataset_path="/datasets/ready"))
+        self.finish()
+        checkpoint = next(event for event in self.events if event.get("stage") == "checkpoint")
+        self.assertEqual(checkpoint["lora_path"], self.job.target_run_dir + "/checkpoints/lora")
 
+    def test_stop_command_timeout_reenables_retry(self):
+        self.synthetic_worker("import json,sys,time; json.load(sys.stdin); print('ready',flush=True); time.sleep(60)")
+        self.stack.enter_context(patch("desktop.training_jobs._CONTROL_TIMEOUT_MS", 75))
+        cancel = self.stack.enter_context(patch("desktop.training_jobs.backends.cancel_command", return_value=python_command("import time; time.sleep(60)")))
+        self.job.start(self.settings(backend="docker_container", container_name="trainer", target_dataset_path="/datasets/ready"))
+        self.assertTrue(wait_until(lambda: "ready" in self.outputs))
+        self.job.cancel()
+        self.assertTrue(wait_until(lambda: bool(self.stop_failures)))
+        self.assertFalse(self.job._controls)
+        self.assertFalse(self.job._cancel_requested)
+        self.assertIn("timed out", self.stop_failures[-1])
+        self.job.cancel()
+        self.assertTrue(wait_until(lambda: len(self.stop_failures) == 2))
+        self.assertEqual(cancel.call_count, 2)
+
+    def test_force_supersedes_hung_stop_and_missing_terminal_is_cancelled(self):
+        self.synthetic_worker("import json,sys,time; json.load(sys.stdin); print('ready',flush=True); time.sleep(60)")
+        controls = []
+
+        def command(target, run_id, *, force=False):
+            controls.append(force)
+            if force:
+                pid = int(self.job.process.processId())
+                return python_command(f"import os,signal; os.kill({pid},signal.SIGTERM)")
+            return python_command("import time; print('stop-command-ready',flush=True); time.sleep(60)")
+
+        self.stack.enter_context(patch("desktop.training_jobs.backends.cancel_command", side_effect=command))
+        self.stack.enter_context(patch("desktop.training_jobs.backends.status_command", return_value=python_command(
+            "import json; print(json.dumps({'process_alive':False,'scan_complete':True,'status_present':False}))")))
+        self.job.start(self.settings(backend="docker_container", container_name="trainer", target_dataset_path="/datasets/ready"))
+        self.assertTrue(wait_until(lambda: "ready" in self.outputs))
+        self.job.cancel()
+        self.assertTrue(wait_until(lambda: "stop-command-ready" in self.outputs))
+        started = time.monotonic()
+        self.job.cancel(force=True)
+        self.assertLess(time.monotonic() - started, .5)
+        self.finish()
+        self.assertEqual(self.results[0][0], "cancelled")
+        self.assertEqual(controls[:2], [False, True])
+        self.assertFalse(self.stop_failures)
+        record = json.loads((self.job.run_dir / "status.json").read_text(encoding="utf-8"))
+        self.assertTrue(record["force_requested"])
+
+    def test_force_exit_137_is_cancelled_without_waiting_for_a_complete_scan(self):
+        marker = self.root / "forced"
+        self.synthetic_worker(
+            "import json,sys,time,pathlib; json.load(sys.stdin)\n"
+            "print('ready',flush=True)\n"
+            f"marker=pathlib.Path({str(marker)!r})\n"
+            "while not marker.exists(): time.sleep(.01)\n"
+            "sys.exit(137)\n"
+        )
+        self.stack.enter_context(patch("desktop.training_jobs.backends.cancel_command", return_value=python_command(
+            f"from pathlib import Path; Path({str(marker)!r}).touch()")))
+        self.stack.enter_context(patch("desktop.training_jobs.backends.status_command", return_value=python_command(
+            "import json; print(json.dumps({'process_alive':False,'scan_complete':False,'status_present':False}))")))
+        self.job.start(self.settings(backend="docker_container", container_name="trainer", target_dataset_path="/datasets/ready"))
+        self.assertTrue(wait_until(lambda: "ready" in self.outputs))
+        self.job.cancel(force=True)
+        self.finish()
+        self.assertEqual(self.results[0][0], "cancelled")
+
+    def test_recovery_restores_current_telemetry_paths_start_time_and_force_intent(self):
+        self.stack.enter_context(patch.dict(os.environ, {"DATASETS_DIR": str(self.root)}))
+        settings = self.settings(backend="docker_compose", target_dataset_path="/datasets/ready")
+        run_dir = self.root / "run output" / "recovered-run"
+        run_dir.mkdir(parents=True)
+        target_dir = "/workspace/datasets/run output/recovered-run"
+        (run_dir / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+        (run_dir / "request.json").write_text(json.dumps({"run_id": "run-recovered", "run_dir": target_dir}), encoding="utf-8")
+        (run_dir / "status.json").write_text(json.dumps({
+            "status": "unknown", "run_id": "run-recovered", "target_run_dir": target_dir, "force_requested": True,
+        }), encoding="utf-8")
+        started_at = "2026-01-01T00:00:00Z"
+        payload = {"status": "running", "status_valid": True, "status_present": True,
+                   "process_alive": True, "scan_complete": True,
+                   "record": {"run_id": "run-recovered", "started_at": started_at, "step": 17,
+                              "total_steps": 100, "metrics": {"train/loss": .4},
+                              "checkpoint_path": target_dir + "/checkpoint", "lora_path": target_dir + "/checkpoint/lora"}}
+        self.stack.enter_context(patch("desktop.training_jobs.backends.status_command", return_value=python_command(
+            f"import json; print(json.dumps({payload!r}))")))
+        self.assertTrue(self.job.recover(run_dir))
+        self.assertTrue(wait_until(lambda: any(event.get("step") == 17 for event in self.events)))
+        event = next(event for event in self.events if event.get("step") == 17)
+        self.assertEqual(event["started_at"], started_at)
+        self.assertEqual(event["lora_path"], str(run_dir / "checkpoint" / "lora"))
+        self.assertEqual(event["metrics"], {"train/loss": .4})
+        self.assertTrue(self.job._force_requested)
+        payload["record"]["step"] = 18
+        self.job._handle_status_observation(payload)
+        self.assertEqual(self.events[-1]["step"], 18, "Telemetry must update even when process/status are unchanged")
+        with patch.object(self.job, "_run_control") as control:
+            self.job.cancel(force=True)
+            control.assert_called_once_with(
+                backends.cancel_command(self.job._target, "run-recovered", force=True), force=True, prior_force=True)
+            self.job.cancel(force=True)
+            self.assertEqual(control.call_count, 1)
+        self.job._handle_status_observation({"process_alive": False, "scan_complete": True, "status_present": False})
+        self.assertEqual(self.results[0][0], "cancelled")
+        self.assertFalse(self.job.running)
+
+    def test_recovered_force_intent_allows_a_new_cooperative_stop(self):
+        run_dir = self.root / "recovered-run"
+        run_dir.mkdir()
+        settings = self.settings(backend="docker_container", container_name="trainer",
+                                 target_dataset_path="/datasets/ready")
+        target_dir = "/training-runs/recovered-run"
+        (run_dir / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+        (run_dir / "request.json").write_text(json.dumps({
+            "run_id": "run-recovered", "run_dir": target_dir,
+        }), encoding="utf-8")
+        (run_dir / "status.json").write_text(json.dumps({
+            "status": "unknown", "run_id": "run-recovered",
+            "target_run_dir": target_dir, "force_requested": True,
+        }), encoding="utf-8")
+        with patch.object(self.job, "_poll_status"), patch.object(self.job, "_run_control") as control:
+            self.assertTrue(self.job.recover(run_dir))
+            self.job._handle_status_observation({"process_alive": True, "scan_complete": True,
+                                                 "status_present": False})
+            self.job.cancel()
+            control.assert_called_once_with(
+                backends.cancel_command(self.job._target, "run-recovered"), force=False, prior_force=True)
+            self.assertTrue(self.job._force_requested)
+            self.job.cancel()
+            self.assertEqual(control.call_count, 1)
+            self.job._handle_status_observation({"process_alive": False, "scan_complete": True,
+                                                 "status_present": False})
+        self.assertEqual(self.results[0][0], "cancelled")
+
+    def recover_force_run(self, **settings):
+        run_dir = self.root / "recovered-force-run"
+        run_dir.mkdir()
+        (run_dir / "settings.json").write_text(json.dumps(self.settings(
+            backend="docker_container", container_name="trainer", target_dataset_path="/datasets/ready", **settings,
+        )), encoding="utf-8")
+        (run_dir / "request.json").write_text(json.dumps({
+            "run_id": "run-recovered", "run_dir": "/runs/recovered",
+        }), encoding="utf-8")
+        (run_dir / "status.json").write_text(json.dumps({
+            "status": "unknown", "run_id": "run-recovered", "target_run_dir": "/runs/recovered",
+            "force_requested": True,
+        }), encoding="utf-8")
+        self.stack.enter_context(patch.object(self.job, "_poll_status"))
+        self.assertTrue(self.job.recover(run_dir))
+        return run_dir
+
+    def test_recovered_force_intent_can_escalate_an_inflight_cooperative_stop(self):
+        self.recover_force_run()
+        controls = []
+
+        def command(_target, _run_id, *, force=False):
+            controls.append(force)
+            return python_command("import time; print('control ready',flush=True); time.sleep(60)")
+
+        self.stack.enter_context(patch("desktop.training_jobs.backends.cancel_command", side_effect=command))
+        self.job.cancel()
+        self.assertTrue(wait_until(lambda: "control ready" in self.outputs))
+        old = next(iter(self.job._controls))
+        self.job.cancel(force=True)
+        self.assertEqual(controls, [False, True])
+        self.assertNotIn(old, self.job._controls)
+        self.assertNotIn(old, self.job._control_kinds)
+        self.assertTrue(old.waitForFinished(3000))
+        self.assertTrue(self.job._force_dispatched)
+        self.job.cancel(force=True)
+        self.assertEqual(controls, [False, True])
+        self.job._handle_status_observation({"process_alive": False, "scan_complete": True, "status_present": False})
+        self.assertEqual(self.results[0][0], "cancelled")
+        # Reap the pending synthetic force control without leaving a long-lived child.
+        for control in tuple(self.job._controls):
+            control.kill()
+        self.assertTrue(wait_until(lambda: not self.job._controls))
+
+    def test_recovered_force_exit_three_preserves_intent_for_retry_and_reconciliation(self):
+        run_dir = self.recover_force_run()
+        cancel = self.stack.enter_context(patch("desktop.training_jobs.backends.cancel_command", return_value=python_command(
+            "raise SystemExit(3)")))
+        for attempt in (1, 2):
+            self.job.cancel(force=True)
+            self.assertTrue(wait_until(lambda: len(self.stop_failures) == attempt))
+            self.assertFalse(self.job._cancel_requested)
+            self.assertFalse(self.job._force_dispatched)
+            self.assertTrue(self.job._force_requested)
+            self.assertTrue(json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["force_requested"])
+        self.assertEqual(cancel.call_count, 2)
+        self.job._handle_status_observation({"process_alive": False, "scan_complete": True, "status_present": False})
+        self.assertEqual(self.results[0][0], "cancelled")
+        self.assertEqual(json.loads((run_dir / "status.json").read_text(encoding="utf-8"))["status"], "cancelled")
+
+    def test_compose_recovery_does_not_require_current_host_dataset_mapping(self):
+        run_dir = self.root / "compose-recovered"
+        run_dir.mkdir()
+        settings = self.settings(backend="docker_compose", target_dataset_path="")
+        (run_dir / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+        (run_dir / "request.json").write_text(json.dumps({
+            "run_id": "run-compose", "run_dir": "/runs/compose", "dataset_path": "/old/dataset",
+        }), encoding="utf-8")
+        for datasets_dir in (None, str(self.root / "unrelated-datasets")):
+            with self.subTest(datasets_dir=datasets_dir), patch.dict(os.environ), patch.object(self.job, "_poll_status"):
+                if datasets_dir is None:
+                    os.environ.pop("DATASETS_DIR", None)
+                else:
+                    os.environ["DATASETS_DIR"] = datasets_dir
+                (run_dir / "status.json").write_text(json.dumps({
+                    "status": "running", "run_id": "run-compose", "target_run_dir": "/runs/compose",
+                }), encoding="utf-8")
+                self.assertTrue(self.job.recover(run_dir))
+                self.assertEqual(self.job._request["dataset_path"], "/old/dataset")
+                self.assertTrue(self.job.running)
+                self.job.shutdown()
+
+    def test_repeated_runs_keep_distinct_records_and_logs(self):
         self.synthetic_worker("import json,sys; json.load(sys.stdin); print('MAPPERATORINATOR_TRAIN_EVENT {\"event\":\"completed\"}')")
         self.job.start(self.settings())
         self.finish()
@@ -545,6 +785,22 @@ class DatasetImportJobTests(unittest.TestCase):
         self.assertEqual(self.completed, [summary])
         self.assertFalse(self.failed)
 
+    def test_omitted_import_status_defaults_to_ranked(self):
+        observed = {}
+
+        def importer(*_args, **kwargs):
+            observed.update(kwargs)
+            return SimpleNamespace(maps_added=1)
+
+        self.module.import_dataset = importer
+        request = self.request()
+        request.pop("status")
+        self.job.start(request)
+        self.assertTrue(wait_until(lambda: not self.job.running))
+        self.assertEqual(observed["status"], "ranked")
+        self.assertEqual(len(self.completed), 1)
+        self.assertFalse(self.failed)
+
     def test_lazer_source_is_inspected_by_importer_and_errors_are_signalled(self):
         def importer(*_args, **_kwargs):
             raise RuntimeError("native library could not read installation")
@@ -570,16 +826,19 @@ class DatasetImportJobTests(unittest.TestCase):
         self.job.setParent(parent)
         self.job.start(self.request())
         self.assertTrue(wait_until(entered.is_set))
-        started = time.monotonic()
-        self.job.shutdown()
-        self.assertLess(time.monotonic() - started, .5)
-        self.assertTrue(wait_until(acknowledged.is_set))
-        self.assertTrue(self.job.running)
-        self.assertIsNone(self.job.parent())
-        parent.deleteLater()
-        APP.processEvents()
-        release.set()
-        self.assertTrue(wait_until(lambda: not self.job.running))
+        thread = self.job._thread
+        release_timer = threading.Timer(.1, release.set)
+        release_timer.start()
+        try:
+            self.job.shutdown()
+            self.assertTrue(acknowledged.is_set())
+            self.assertFalse(thread.isRunning(), "Shutdown must join without relying on queued Qt signals")
+            self.assertIsNone(self.job.parent())
+            parent.deleteLater()
+            self.assertTrue(wait_until(lambda: not self.job.running))
+        finally:
+            release.set()
+            release_timer.join()
         self.assertEqual(self.cancelled, [True])
         self.assertFalse(self.completed)
         self.assertFalse(self.failed)

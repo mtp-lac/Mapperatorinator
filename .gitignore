@@ -16,6 +16,9 @@ test_inference_mai_mod.py
 /.mimosa/
 /.zcode/
 /LoRA/
+/tools/lazer_reader/bin/
+/tools/lazer_reader/obj/
+/tools/lazer_reader/dist/
 /datasets/*/
 /New folder/
 /Mapperator.ConsoleApp.exe
@@ -26,3 +29,6 @@ test_inference_mai_mod.py
 
 # Local API credentials
 /config.json
+
+# Local model weights
+/MODELS/

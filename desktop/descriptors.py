@@ -7,7 +7,7 @@ from PyQt6.QtWidgets import (
     QPushButton, QStyle, QStyleOptionButton, QVBoxLayout, QWidget,
 )
 
-from desktop.core import descriptor_catalog
+from desktop.core import _list, descriptor_catalog
 
 
 class DescriptorCheckBox(QCheckBox):
@@ -144,17 +144,19 @@ class DescriptorPanel(QWidget):
         self._filter()
 
     def set_selections(self, positive, negative):
-        positive = set(positive or [])
-        negative = set(negative or [])
-        self._states = {value: Qt.CheckState.Checked for value in positive}
-        self._states.update({value: Qt.CheckState.PartiallyChecked for value in negative})
+        positive = set(_list(positive, "descriptors"))
+        negative = set(_list(negative, "negative_descriptors"))
+        states = {value: Qt.CheckState.Checked for value in positive}
+        states.update({value: Qt.CheckState.PartiallyChecked for value in negative})
         unavailable = (positive | negative) - self.items.keys()
+        notice = "Unavailable selections are inactive for this model and game mode: " + ", ".join(sorted(unavailable))
+        self._states = states
         for value, checkbox in self.items.items():
             checkbox.blockSignals(True)
             checkbox.setCheckState(self._states.get(value, Qt.CheckState.Unchecked))
             checkbox.blockSignals(False)
             checkbox._describe_state()
-        self.notice.setText("Unavailable selections are inactive for this model and game mode: " + ", ".join(sorted(unavailable)))
+        self.notice.setText(notice)
         self.notice.setVisible(bool(unavailable))
         self._selection_changed()
 

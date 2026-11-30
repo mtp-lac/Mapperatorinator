@@ -128,6 +128,10 @@ def run_training(args: TrainConfig) -> str | None:
 
     if args.checkpoint_path:
         accelerator.load_state(args.checkpoint_path)
+        if args.data.dataset_type == "mmrs":
+            tokenizer.refresh_mmrs_mappers(args)
+            if args.data.descriptor_source == "user_tags" and args.data.add_descriptors:
+                tokenizer.refresh_user_tag_descriptors(args)
         shared.current_train_step = scheduler.scheduler.last_epoch // accelerator.num_processes + 1
 
     if args.compile:

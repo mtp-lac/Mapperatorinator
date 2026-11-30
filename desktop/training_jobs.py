@@ -1,6 +1,7 @@
 """Asynchronous desktop controllers for training and offline dataset imports."""
 
 import codecs
+from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
@@ -35,9 +36,29 @@ _STAGE_LABELS = {
 }
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _STATUS_INSPECTION_TIMEOUT_MS = 10000
+_CONTROL_TIMEOUT_MS = 10000
 # Keep asynchronous work alive if its window closes before it reaches a safe boundary.
 _ACTIVE_JOBS = set()
 _IMPORT_THREADS = set()
+_REAPING_PROCESSES = set()
+
+
+def _dispose_process(process):
+    """Reap killed clients asynchronously before destroying their QProcess."""
+    if process.state() == QProcess.ProcessState.NotRunning:
+        process.deleteLater()
+        return
+    process.setParent(None)
+    _REAPING_PROCESSES.add(process)
+
+    def reaped(*_args):
+        _REAPING_PROCESSES.discard(process)
+        process.deleteLater()
+
+    process.finished.connect(reaped)
+    process.kill()
+
+
 _DEPENDENCY_PROBE = (
     "import importlib.util,sys; "
     "names=('torch','hydra','omegaconf','accelerate','transformers','peft','wandb'); "
@@ -104,6 +125,7 @@ class TrainingJob(QObject):
         self._worker_terminal = None
         self._cancel_requested = False
         self._force_requested = False
+        self._force_dispatched = False
         self._detaching = False
         self._controls = set()
         self._control_kinds = {}
@@ -116,6 +138,7 @@ class TrainingJob(QObject):
         self._reconcile_reason = ""
         self._last_reconcile_observation = None
         self._last_reconcile_error = None
+        self._telemetry = {}
 
     @property
     def running(self):
@@ -166,8 +189,9 @@ class TrainingJob(QObject):
         self.log_path = run_dir / "stdout.log"
         self.run_dir, self.target_run_dir, self.run_id = run_dir, target_run_dir, run_id
         self._settings, self._target, self._request = values, target, request
-        self._worker_launched = self._cancel_requested = self._force_requested = self._detaching = False
+        self._worker_launched = self._cancel_requested = self._force_requested = self._force_dispatched = self._detaching = False
         self._worker_terminal = None
+        self._telemetry = {"started_at": datetime.now(timezone.utc).isoformat()}
         self._phase = None
         self._queue = []
         try:
@@ -311,6 +335,7 @@ class TrainingJob(QObject):
         if payload.get("run_id", self.run_id) != self.run_id:
             self.output.emit(line)
             return
+        payload = self._normalize_telemetry(payload)
         self.progress.emit(payload)
         self.stage.emit(_STAGE_LABELS.get(event, event))
         warning = payload.get("warning") or payload.get("message") if event in {"preflight", "preflight_warning"} else ""
@@ -319,7 +344,33 @@ class TrainingJob(QObject):
         if event in {"completed", "cancelled", "failed"} and prefixed:
             self._worker_terminal = payload
         if event == "checkpoint":
-            self.output.emit("Checkpoint saved: " + str(payload.get("checkpoint_path") or payload.get("lora_path") or "see target output"))
+            self.output.emit("Checkpoint saved: " + str(payload.get("lora_path") or payload.get("checkpoint_path") or "see target output"))
+
+    def _normalize_telemetry(self, payload):
+        payload = dict(payload)
+        for key in ("checkpoint_path", "lora_path"):
+            value = payload.get(key)
+            if not value:
+                continue
+            if isinstance(self._target, backends.LocalTarget):
+                path = Path(str(value)).expanduser()
+                payload[key] = str((path if path.is_absolute() else self.run_dir / path).resolve())
+            else:
+                path = str(PurePosixPath(self.target_run_dir) / str(value))
+                payload[key] = path
+                if isinstance(self._target, backends.ComposeTarget):
+                    try:
+                        payload[key] = str(backends.map_to_local(self._target, path))
+                        payload["target_" + key] = path
+                    except backends.PathMappingError:
+                        # An explicit target output may be outside every mount.
+                        # Preserve that target path for manual artifact retrieval.
+                        pass
+        for key in ("started_at", "step", "total_steps", "epoch", "metrics", "loss",
+                    "checkpoint_path", "lora_path", "target_checkpoint_path", "target_lora_path"):
+            if key in payload:
+                self._telemetry[key] = payload[key]
+        return payload
 
     def _process_error(self, process, error):
         if process is not self.process or error != QProcess.ProcessError.FailedToStart:
@@ -358,7 +409,11 @@ class TrainingJob(QObject):
                 QTimer.singleShot(0, self._advance)
             return
         terminal = self._worker_terminal
-        if terminal:
+        if self._force_requested and (terminal or isinstance(self._target, backends.LocalTarget) or code == 137):
+            # Docker exec propagates the target's SIGKILL as exit 137. Other
+            # client exits may just be transport loss and still need inspection.
+            self._finish("cancelled", "Training force-stopped; the latest in-progress checkpoint may not have been saved.")
+        elif terminal:
             status = terminal.get("event", terminal.get("stage"))
             message = terminal.get("message") or terminal.get("error") or {
                 "completed": "Training completed.", "cancelled": "Training cancelled after saving its checkpoint.",
@@ -372,8 +427,6 @@ class TrainingJob(QObject):
                 f"Training connection ended (exit code {code}) without a worker terminal event. "
                 "Keeping the run busy while its target status is reconciled."
             )
-        elif self._force_requested:
-            self._finish("cancelled", "Training force-stopped; the latest in-progress checkpoint may not have been saved.")
         else:
             self._finish("failed", f"Training worker exited without a completion event (exit code {code}). See {self.log_path}.")
 
@@ -407,6 +460,7 @@ class TrainingJob(QObject):
         self._record_status("unknown", self._reconcile_reason)
         self.stage.emit("Reconciling training status")
         self.progress.emit({
+            **self._telemetry,
             "event": "status_reconcile", "run_id": self.run_id,
             "status": "unknown", "process_alive": None,
         })
@@ -446,8 +500,7 @@ class TrainingJob(QObject):
         if process is not self._inspection_process:
             return
         self._inspection_process = None
-        process.kill()
-        process.deleteLater()
+        _dispose_process(process)
         self._reconcile_failed("status inspection timed out")
 
     def _read_inspection(self, process, *, final=False):
@@ -507,7 +560,11 @@ class TrainingJob(QObject):
         scan_complete = bool(payload.get("scan_complete", True))
         status_valid = bool(payload.get("status_valid", status is not None))
         status_present = bool(payload.get("status_present", status is not None))
-        observation = (status, process_alive, scan_complete, status_valid, status_present)
+        record = payload.get("record")
+        if status_valid and isinstance(record, dict) and record.get("run_id", self.run_id) == self.run_id:
+            self._normalize_telemetry(record)
+        observation = (status, process_alive, scan_complete, status_valid, status_present,
+                       json.dumps(self._telemetry, sort_keys=True))
         if observation != self._last_reconcile_observation:
             self._last_reconcile_observation = observation
             shown_status = status or "missing"
@@ -519,12 +576,17 @@ class TrainingJob(QObject):
                 detail = f"Target status: {shown_status}; worker process is not visible."
             self._say(detail)
             self.progress.emit({
+                **self._telemetry,
                 "event": "status_reconcile", "run_id": self.run_id,
                 "status": status or "unknown", "process_alive": process_alive,
                 "scan_complete": scan_complete,
             })
             self.stage.emit("Training status: " + (status or "uncertain"))
             self._last_reconcile_error = None
+
+        if self._force_requested and not process_alive and (scan_complete or (status_valid and status in terminal_statuses)):
+            self._finish("cancelled", "Training force-stopped; the latest in-progress checkpoint may not have been saved.")
+            return
 
         if not process_alive and status in terminal_statuses and status_valid:
             message = payload.get("message") or {
@@ -550,14 +612,22 @@ class TrainingJob(QObject):
     def cancel(self, force=False):
         if not self.running:
             return
-        # A control request is itself asynchronous. Repeated clicks must not
-        # enqueue duplicate stop/force commands against the same run.
+        # Force supersedes a wedged cooperative Docker command. Old callbacks
+        # are fenced by membership and cannot clear the new force latch.
         if self._controls:
+            if not force or "force" in self._control_kinds.values():
+                return
+            for process in tuple(self._controls):
+                self._controls.discard(process)
+                self._control_kinds.pop(process, None)
+                _dispose_process(process)
+        if self._cancel_requested and (not force or self._force_dispatched):
             return
-        if self._cancel_requested and (not force or self._force_requested):
-            return
+        prior_force = self._force_requested
         self._cancel_requested = True
         self._force_requested = self._force_requested or bool(force)
+        self._force_dispatched = self._force_dispatched or bool(force)
+        self._record_status("preparing" if self._phase != "worker" else "unknown" if self._reconciling else "running")
         self.stage.emit("Force-stopping training" if force else "Stop requested; waiting for a safe checkpoint")
         if self._phase != "worker":
             if self.process is None:
@@ -577,7 +647,8 @@ class TrainingJob(QObject):
             if force:
                 self._force_local()
         else:
-            self._run_control(backends.cancel_command(self._target, self.run_id, force=force), force=bool(force))
+            self._run_control(backends.cancel_command(self._target, self.run_id, force=force),
+                              force=bool(force), prior_force=prior_force)
 
     def _force_local(self):
         process = self.process
@@ -599,7 +670,7 @@ class TrainingJob(QObject):
         else:
             process.kill()
 
-    def _run_control(self, command, *, force=False):
+    def _run_control(self, command, *, force=False, prior_force=False):
         process = QProcess(self)
         self._controls.add(process)
         self._control_kinds[process] = "force" if force else "stop"
@@ -607,6 +678,8 @@ class TrainingJob(QObject):
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
         def read(final=False):
+            if process not in self._controls:
+                return
             text = decoder.decode(bytes(process.readAllStandardOutput()), final=final)
             if text.strip():
                 self._say(text.strip())
@@ -617,21 +690,23 @@ class TrainingJob(QObject):
             kind = self._control_kinds.pop(process, "force" if force else "stop")
             read(final=True)
             self._controls.discard(process)
-            process.deleteLater()
-            if code != 0:
+            _dispose_process(process)
+            if code != 0 and self.running:
                 message = failure_message or f"Stop command failed (exit code {code}); training status is unchanged."
                 self._say(message)
                 # A failed cooperative request must not permanently disable
                 # the page's Stop button. Exit 3 means no matching PID, which
                 # is not proof that the run completed.
-                if kind == "stop":
-                    self._cancel_requested = False
-                else:
-                    self._force_requested = False
+                self._cancel_requested = False
+                if kind == "force":
+                    self._force_dispatched = False
+                    self._force_requested = prior_force
+                self._record_status("unknown" if self._reconciling else "running")
                 self.stop_request_failed.emit(message)
                 self.stage.emit("Stop request failed; training is still running")
-            elif kind == "force" and not isinstance(self._target, backends.LocalTarget):
-                self._say("Force-stop command finished; waiting for the worker connection to close.")
+            elif code == 0 and self.running and kind == "force" and not isinstance(self._target, backends.LocalTarget):
+                self._begin_reconcile("Force-stop command finished; checking that the target worker has exited.")
+                self._schedule_status_poll()
             self._release()
 
         def error(value):
@@ -641,10 +716,17 @@ class TrainingJob(QObject):
                 # cleanup and the membership guard makes this callback safe.
                 done(-1, QProcess.ExitStatus.NormalExit, message)
 
+        def timed_out():
+            if process not in self._controls:
+                return
+            process.kill()
+            done(-1, QProcess.ExitStatus.CrashExit, "Stop command timed out; retry or force-stop training.")
+
         process.readyReadStandardOutput.connect(read)
         process.finished.connect(done)
         process.errorOccurred.connect(error)
         process.start(command.program, list(command.args))
+        QTimer.singleShot(_CONTROL_TIMEOUT_MS, timed_out)
 
     def _say(self, message):
         if self._log:
@@ -654,6 +736,8 @@ class TrainingJob(QObject):
     def _record_status(self, status, message=""):
         try:
             _json_write(self.run_dir / "status.json", {
+                "telemetry": self._telemetry,
+                "force_requested": self._force_requested,
                 "status": status, "message": message, "run_id": self.run_id,
                 "host_run_dir": str(self.run_dir), "target_run_dir": self.target_run_dir,
                 "backend": self._settings["backend"],
@@ -671,9 +755,12 @@ class TrainingJob(QObject):
         inspection = self._inspection_process
         self._inspection_process = None
         if inspection is not None:
-            inspection.kill()
-            inspection.deleteLater()
+            _dispose_process(inspection)
         self._queue.clear()
+        if self.process is not None:
+            process = self.process
+            self.process = None
+            _dispose_process(process)
         self._record_status(status, message)
         self._say(message)
         if self._log:
@@ -720,6 +807,12 @@ class TrainingJob(QObject):
                     continue
                 if record.get("status") not in {"running", "unknown"}:
                     continue
+                if (raw_settings.get("backend") == "docker_compose"
+                        and not raw_settings.get("target_dataset_path")
+                        and request.get("dataset_path")):
+                    # Reconnect using the launched run's container path even if
+                    # the host mount configuration changed since it started.
+                    raw_settings = {**raw_settings, "target_dataset_path": request["dataset_path"]}
                 validated = validate_training_settings(raw_settings, check_paths=False)
                 values = validated["settings"]
                 if not _container_backend(values):
@@ -751,8 +844,12 @@ class TrainingJob(QObject):
             self._required = True
             self._worker_launched = True
             self._worker_terminal = None
+            self._force_requested = record.get("force_requested") is True
+            self._force_dispatched = False
+            # Saved force intent classifies a missing terminal record; this
+            # controller has no pending stop command and must allow a retry.
             self._cancel_requested = False
-            self._force_requested = False
+            self._telemetry = dict(record.get("telemetry") or {}) if isinstance(record.get("telemetry"), dict) else {}
             self._detaching = False
             self._buffer = ""
             self._decoder = None
@@ -805,9 +902,16 @@ class _DatasetImportThread(QThread):
                 return
             request = self.request
             self.output.emit(f"Importing {request['source_path']} into {request['dataset_path']}")
+            sources = request.get("selected_paths")
+            if sources is None:
+                sources = [request["source_path"]]
             self.result = import_dataset(
-                [request["source_path"]], request["dataset_path"], status=request["status"],
+                sources, request["dataset_path"], status=request["status"],
                 user_id=request["mapper_id"], year=request["year"],
+                selected_checksums=request.get("selected_checksums"),
+                metadata_overrides=request.get("metadata_overrides"),
+                api_metadata=request.get("api_metadata"),
+                tags_metadata=request.get("tags_metadata"),
                 progress=self.progress.emit, cancel=self.cancel_event.is_set,
             )
         except Exception as exc:
@@ -845,7 +949,7 @@ class DatasetImportJob(QObject):
         output = str(values.get("dataset_path") or values.get("dataset_output") or "").strip()
         if not source or not output:
             raise ValueError("An import source and dataset output path are required")
-        status = values.get("status", "graveyard")
+        status = values.get("status", "ranked")
         if status not in STATUSES:
             raise ValueError("Select a supported dataset status")
         try:
@@ -860,9 +964,44 @@ class DatasetImportJob(QObject):
         source_path = Path(os.path.expandvars(source)).expanduser().resolve()
         if values.get("source_type", "stable") == "stable" and (source_path / "Songs").is_dir():
             source_path = source_path / "Songs"
+        selected_paths = values.get("selected_paths")
+        if selected_paths is not None:
+            if not isinstance(selected_paths, (list, tuple)) or not selected_paths:
+                raise ValueError("Select at least one local difficulty to import")
+            selected = []
+            for value in selected_paths:
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError("Selected difficulties must be local .osu file paths")
+                path = Path(os.path.expandvars(value)).expanduser().resolve()
+                if path.suffix.lower() != ".osu" or not path.is_file():
+                    raise ValueError("A selected .osu difficulty is no longer available; scan the library again")
+                try:
+                    path.relative_to(source_path)
+                except ValueError:
+                    raise ValueError("Selected difficulties must belong to the chosen source") from None
+                selected.append(str(path))
+            selected_paths = list(dict.fromkeys(selected))
+        selected_checksums = values.get("selected_checksums")
+        if selected_checksums is not None:
+            if (not isinstance(selected_checksums, (list, tuple)) or not selected_checksums
+                    or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-fA-F]{32}", value)
+                           for value in selected_checksums)):
+                raise ValueError("Select at least one valid local difficulty checksum")
+            selected_checksums = list(dict.fromkeys(value.lower() for value in selected_checksums))
+        extras = {}
+        for key in ("metadata_overrides", "api_metadata", "tags_metadata"):
+            value = values.get(key)
+            if value is not None and not isinstance(value, dict):
+                raise ValueError(f"{key} must be an object")
+            extras[key] = deepcopy(value)
+        output_path = Path(os.path.expandvars(output)).expanduser().resolve()
+        if source_path.is_dir() and output_path.is_relative_to(source_path):
+            raise ValueError("Choose a dataset output outside the source library")
         thread = _DatasetImportThread({
-            "source_path": str(source_path), "dataset_path": str(Path(os.path.expandvars(output)).expanduser().resolve()),
+            "source_path": str(source_path), "dataset_path": str(output_path),
             "status": status, "mapper_id": mapper_id, "year": year,
+            "selected_paths": selected_paths, "selected_checksums": selected_checksums,
+            **extras,
         })
         self._thread = thread
         _ACTIVE_JOBS.add(self)
@@ -895,7 +1034,13 @@ class DatasetImportJob(QObject):
             self._thread.cancel_event.set()
 
     def shutdown(self):
-        """Cancel cooperatively and retain the thread until its finished signal."""
-        if self.running:
+        """Cancel and join before QApplication tears down Python/Qt objects."""
+        thread = self._thread
+        if thread is not None:
             self.setParent(None)
             self.cancel()
+            if not thread.wait(5000):
+                # Terminating a dataset commit can corrupt its transaction.
+                # App quit must wait for the cooperative boundary instead.
+                self.output.emit("Waiting for dataset import to finish cancelling.")
+                thread.wait()

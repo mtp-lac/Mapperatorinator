@@ -23,9 +23,9 @@ logging is untouched, so events stay readable alongside the existing logs::
     {"stage": "completed", "timestamp": "...", "step": 65537, "total_steps": 65536,
      "checkpoint_path": "...", "lora_path": "..."}
 
-``stop_requested`` is emitted when a stop request is observed at an optimizer-step
-synchronization boundary. All ranks reduce the request before branching, so they
-leave the loop together. Cooperative ``cancelled`` saves a regular Accelerate
+``stop_requested`` is emitted when a stop request is observed at a microbatch
+boundary, including nonsynchronized gradient-accumulation steps. All ranks reduce
+the request before branching, so they leave the loop together. Cooperative ``cancelled`` saves a regular Accelerate
 checkpoint and LoRA export, then atomically records status before its terminal
 event. A forced process termination can interrupt training and does not promise
 a final checkpoint or a clean terminal event.
@@ -34,9 +34,9 @@ Cooperative stop request
 ========================
 Set ``TORII_TRAIN_STOP_REQUEST`` to one of the truthy values (``1``, ``true``,
 ``yes``, ``on``, case-insensitive), or set ``TORII_TRAIN_STOP_FILE`` to a shared
-file path and create that file, to ask the trainer to stop. The request is checked live at every optimizer-step synchronization boundary
-(once per ``accelerator.sync_gradients`` step), then reduced across the
-accelerator so every rank leaves the training loop together. When honored, the
+file path and create that file, to ask the trainer to stop. The request is checked
+live every microbatch, including when ``accelerator.sync_gradients`` is false,
+then reduced across the accelerator so every rank leaves the training loop together. When honored, the
 trainer saves a full Accelerate checkpoint plus the LoRA export through the
 regular checkpoint path. The desktop worker supplies
 ``TORII_TRAIN_STATUS_FILE``; the main process atomically writes final status
@@ -82,8 +82,9 @@ def save_training_status(
         total_steps: Optional[int] = None,
         epoch: Optional[int] = None,
         env: Optional[Mapping[str, str]] = None,
+        **details: Any,
 ) -> bool:
-    """Atomically persist a run's final state before its terminal event.
+    """Atomically merge current telemetry or a terminal state into the run record.
 
     Standalone trainer runs without the desktop worker's status path are a
     no-op. Distributed ranks share the path, so callers must invoke this only
@@ -93,8 +94,21 @@ def save_training_status(
     status_path = environ.get(STATUS_FILE_ENV_VAR)
     if not status_path:
         return False
-    payload = {"status": str(status)}
+    path = Path(status_path)
+    payload = {}
     run_id = environ.get(_RUN_ID_ENV_VAR)
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(existing, dict) and existing.get("run_id", run_id) == run_id:
+            payload.update(existing)
+    except (OSError, ValueError):
+        pass
+    if "metrics" in details:
+        details["metrics"] = {**payload.get("metrics", {}), **details["metrics"]}
+    payload.update(details)
+    if details.get("timestamp"):
+        payload.setdefault("started_at", details["timestamp"])
+    payload["status"] = str(status)
     if run_id:
         payload["run_id"] = run_id
     if step is not None:
@@ -104,7 +118,6 @@ def save_training_status(
     if epoch is not None:
         payload["epoch"] = int(epoch)
 
-    path = Path(status_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
@@ -187,8 +200,27 @@ class TrainingEventEmitter:
         if lora_path is not None:
             event["lora_path"] = _to_jsonable(lora_path)
 
-        self._stream.write(json.dumps(event, default=str) + "\n")
-        self._stream.flush()
+        # Persist before touching the attached Docker stream. A disconnected
+        # desktop must neither lose current telemetry nor abort the trainer.
+        details = {key: value for key, value in event.items() if key != "stage"}
+        details["updated_at"] = event["timestamp"]
+        if metrics is not None:
+            loss = event["metrics"].get("train/loss", event["metrics"].get("test/loss"))
+            if loss is not None:
+                details["loss"] = loss
+        try:
+            save_training_status(
+                stage if stage in {"completed", "cancelled", "failed"} else "running",
+                **details,
+            )
+        except OSError:
+            # Telemetry is best effort when the output volume is unavailable.
+            pass
+        try:
+            self._stream.write(json.dumps(event, default=str) + "\n")
+            self._stream.flush()
+        except OSError:
+            return False
         return True
 
     def emit_terminal(

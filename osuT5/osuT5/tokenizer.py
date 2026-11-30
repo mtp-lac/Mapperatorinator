@@ -39,6 +39,7 @@ class Tokenizer(PushToHubMixin):
         "num_mapper_classes",
         "beatmap_descriptors",
         "descriptor_idx",
+        "tag_id_to_descriptor_idx",
         "num_descriptor_classes",
         "num_cs_classes",
         "metadata",
@@ -64,6 +65,7 @@ class Tokenizer(PushToHubMixin):
         self.num_mapper_classes = 0
         self.beatmap_descriptors: dict[int, list[int]] = {}  # beatmap_id -> [descriptor_idx]
         self.descriptor_idx: dict[str, int] = {}  # descriptor_name -> descriptor_idx
+        self.tag_id_to_descriptor_idx: dict[int, int] = {}
         self.num_descriptor_classes = 0
         self.num_cs_classes = 0
 
@@ -648,22 +650,9 @@ class Tokenizer(PushToHubMixin):
 
             self.num_descriptor_classes = len(self.descriptor_idx)
         elif args.data.descriptor_source == "user_tags":
-            def filter_tags(row):
-                # Zip the two lists together and keep pairs where count >= 2
-                filtered_pairs = [(t, c) for t, c in zip(row['TopTagIds'], row['TopTagCounts']) if c >= args.data.min_top_tag_count]
-
-                # If no tags remain, return None (to make dropping rows easy)
-                if not filtered_pairs:
-                    return None
-
-                # Unzip the pairs back into two separate lists
-                # noinspection PyArgumentList
-                ids, _ = zip(*filtered_pairs)
-                return list(ids)
-
             self._init_user_tag_idx(args)
-            self.beatmap_descriptors = (self.metadata.reset_index().set_index(["Id"])[["TopTagIds", "TopTagCounts"]]
-                                        .apply(filter_tags, axis=1).dropna().to_dict())
+            self._init_user_tag_beatmap_descriptors(args)
+
         else:
             raise ValueError(f"descriptor_source {args.data.descriptor_source} not supported")
 
@@ -686,19 +675,223 @@ class Tokenizer(PushToHubMixin):
         tags_series = df_filtered.groupby(id_col)['tag'].apply(list)
         self.beatmap_descriptors = tags_series.to_dict()
 
-    def _init_user_tag_idx(self, args):
+    @staticmethod
+    def _list_cell(value) -> Optional[list]:
+        """Return a metadata cell as a list, or None when null or not list-like."""
+        if value is None:
+            return None
+        if isinstance(value, (list, tuple, np.ndarray)):
+            try:
+                return list(value)
+            except TypeError:
+                return None  # e.g. zero-dimensional ndarray
+        return None
+
+    @staticmethod
+    def _coerce_tag_int(value) -> Optional[int]:
+        """Coerce an integer tag id or vote count; reject booleans and non-integral floats."""
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, (int, np.integer)):
+            return int(value)
+        if isinstance(value, (float, np.floating)):
+            scalar = float(value)
+            if np.isfinite(scalar) and scalar.is_integer():
+                return int(scalar)
+            return None
+        if isinstance(value, str):
+            try:
+                return int(value.strip())
+            except ValueError:
+                return None
+        return None
+
+    @classmethod
+    def _effective_row_tag_ids(cls, row, min_count: int) -> tuple[bool, list[int]]:
+        """Resolve one metadata row into ``(is_explicit_override, raw_tag_ids)``."""
+        overrides = cls._list_cell(row.get("UserTagOverrides"))
+        if overrides is not None:
+            ids = []
+            for raw in overrides:
+                tag_id = cls._coerce_tag_int(raw)
+                if tag_id is not None:
+                    ids.append(tag_id)
+            return True, ids
+        raw_ids = cls._list_cell(row.get("TopTagIds")) or []
+        raw_counts = cls._list_cell(row.get("TopTagCounts")) or []
+        filtered = []
+        for raw_id, raw_count in zip(raw_ids, raw_counts):
+            tag_id = cls._coerce_tag_int(raw_id)
+            count = cls._coerce_tag_int(raw_count)
+            if tag_id is not None and count is not None and count >= min_count:
+                filtered.append(tag_id)
+        return False, filtered
+
+    def _init_user_tag_idx(self, args, descriptor_capacity=None):
         path = Path(args.data.tags_metadata_path)
 
         if not path.exists():
             raise ValueError(f"tags_metadata_path {path} not found")
 
-        # The tags metadata file is a JSON file with the following format:
+        # The tags metadata file is a JSON file with this format:
         #  { "tags": [ { "id": tag_idx, "name": tag_name }, ... ] }
         with open(path, 'r', encoding="utf-8") as file:
             data = json.load(file)
-        tags = data["tags"]
-        self.descriptor_idx = {tag["name"]: tag["id"] for tag in tags}
-        self.num_descriptor_classes = max(self.descriptor_idx.values()) + 1
+        tags = data.get("tags") if isinstance(data, dict) else None
+        if not isinstance(tags, list):
+            raise ValueError(f"tags_metadata_path {path} must contain a {{\"tags\": [...]}} object")
+        entries = []
+        for tag in tags:
+            if not isinstance(tag, dict):
+                continue
+            name = tag.get("name")
+            tag_id = self._coerce_tag_int(tag.get("id"))
+            if isinstance(name, str) and name and tag_id is not None and tag_id >= 0:
+                entries.append((tag_id, name))
+
+        if descriptor_capacity is None:
+            self.descriptor_idx = {name: tag_id for tag_id, name in entries}
+            self.tag_id_to_descriptor_idx = {tag_id: tag_id for tag_id, _ in entries}
+            self.num_descriptor_classes = max(self.descriptor_idx.values(), default=-1) + 1
+            return
+
+        capacity = max(int(descriptor_capacity), 0)
+        previous = {name: int(index) for name, index in self.descriptor_idx.items()
+                    if isinstance(index, (int, np.integer)) and not isinstance(index, bool)
+                    and 0 <= int(index) < capacity}
+        needed_ids = set()
+        if self.metadata is not None:
+            min_count = int(args.data.min_top_tag_count)
+            for _, row in self.metadata.iterrows():
+                _, candidates = self._effective_row_tag_ids(row, min_count)
+                needed_ids.update(candidates)
+        id_to_name = {tag_id: name for tag_id, name in entries}
+        used = set(previous.values())
+        descriptor_ids = {tag_id: previous[name] for tag_id, name in entries if name in previous}
+        free_ids = iter(index for index in range(capacity) if index not in used)
+        for tag_id in sorted(needed_ids & id_to_name.keys()):
+            if tag_id in descriptor_ids:
+                continue
+            try:
+                descriptor_id = next(free_ids)
+            except StopIteration as exc:
+                raise ValueError(
+                    "The selected user tags exceed the descriptor capacity of the pretrained tokenizer; "
+                    "use a checkpoint with more descriptor classes.") from exc
+            descriptor_ids[tag_id] = descriptor_id
+            previous[id_to_name[tag_id]] = descriptor_id
+        self.descriptor_idx = previous
+        self.tag_id_to_descriptor_idx = descriptor_ids
+        self.num_descriptor_classes = capacity
+
+    def _init_user_tag_beatmap_descriptors(self, args):
+        metadata = self.metadata.reset_index().set_index(["Id"])
+        min_count = int(args.data.min_top_tag_count)
+
+        def filter_tags(row):
+            is_override, raw_ids = self._effective_row_tag_ids(row, min_count)
+            mapped = [self.tag_id_to_descriptor_idx[tag_id]
+                      for tag_id in raw_ids if tag_id in self.tag_id_to_descriptor_idx]
+            if is_override:
+                # An explicit override replaces vote counts entirely; [] means no descriptors.
+                return mapped
+            return mapped if mapped else None
+
+        tag_columns = [column for column in ("TopTagIds", "TopTagCounts", "UserTagOverrides")
+                       if column in metadata.columns]
+        if not {"TopTagIds", "TopTagCounts"} <= set(tag_columns):
+            raise ValueError("MMRS user_tags requires TopTagIds and TopTagCounts columns")
+        # result_type="reduce" keeps per-beatmap results as a Series of lists.
+        values = metadata[tag_columns].apply(filter_tags, axis=1, result_type="reduce")
+        self.beatmap_descriptors = {}
+        for beatmap_id, descriptors in values.items():
+            if descriptors is None:
+                continue
+            try:
+                beatmap_id = int(beatmap_id)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            self.beatmap_descriptors[beatmap_id] = descriptors
+
+    def refresh_mmrs_mappers(self, args):
+        """Refresh beatmap -> mapper UserId bindings from MMRS metadata without altering mapper_idx."""
+        if getattr(args.data, "dataset_type", None) != "mmrs":
+            return
+        uses_mappers = bool(
+            getattr(getattr(args, "model", None), "do_mapper_embed", False)
+            or getattr(args.data, "add_mapper_token", False)
+        )
+        if not uses_mappers:
+            return
+        metadata = getattr(self, "metadata", None)
+        if metadata is None:
+            metadata = self._get_metadata(args)
+            self.metadata = metadata
+        if "UserId" not in metadata.columns:
+            return
+        reset = metadata.reset_index()
+        if "Id" not in reset.columns:
+            return
+        for beatmap_id, user_id in zip(reset["Id"], reset["UserId"]):
+            bid = self._coerce_tag_int(beatmap_id)
+            uid = self._coerce_tag_int(user_id)
+            if bid is not None and uid is not None:
+                self.beatmap_mapper[bid] = uid
+
+    def apply_lora_descriptor_metadata(self, metadata: Optional[dict]) -> None:
+        """Overlay persisted LoRA user-tag descriptor mappings within the tokenizer's capacity."""
+        if not isinstance(metadata, dict):
+            return
+        raw_desc = metadata.get("descriptor_idx")
+        raw_tags = metadata.get("tag_id_to_descriptor_idx")
+        if raw_desc is None and raw_tags is None:
+            return
+        descriptor_range = self.event_range.get(EventType.DESCRIPTOR)
+        if descriptor_range is None:
+            print("Warning: Skipping LoRA descriptor metadata because the tokenizer has no descriptor token range.")
+            return
+        capacity = max(int(descriptor_range.max_value), 0)
+        validated_desc = None
+        if raw_desc is not None:
+            if not isinstance(raw_desc, dict):
+                print("Warning: Ignoring invalid LoRA descriptor_idx metadata.")
+                return
+            validated_desc = {}
+            for name, raw_index in raw_desc.items():
+                idx = self._coerce_tag_int(raw_index)
+                if not isinstance(name, str) or not name or idx is None or not 0 <= idx < capacity:
+                    print(f"Warning: Ignoring invalid LoRA descriptor_idx entry: {name!r}: {raw_index!r}")
+                    return
+                validated_desc[name] = idx
+        validated_tags = None
+        if raw_tags is not None:
+            if not isinstance(raw_tags, dict):
+                print("Warning: Ignoring invalid LoRA tag_id_to_descriptor_idx metadata.")
+                return
+            validated_tags = {}
+            for raw_tag_id, raw_index in raw_tags.items():
+                tag_id = self._coerce_tag_int(raw_tag_id)
+                idx = self._coerce_tag_int(raw_index)
+                if tag_id is None or tag_id < 0 or idx is None or not 0 <= idx < capacity:
+                    print(f"Warning: Ignoring invalid LoRA tag_id_to_descriptor_idx entry: {raw_tag_id!r}: {raw_index!r}")
+                    return
+                validated_tags[tag_id] = idx
+        if validated_desc is not None:
+            self.descriptor_idx = validated_desc
+        if validated_tags is not None:
+            self.tag_id_to_descriptor_idx = validated_tags
+
+    def refresh_user_tag_descriptors(self, args):
+        """Refresh curated MMRS labels while retaining a checkpoint's token range."""
+        if args.data.dataset_type != "mmrs" or args.data.descriptor_source != "user_tags":
+            return
+        descriptor_range = self.event_range.get(EventType.DESCRIPTOR)
+        if descriptor_range is None:
+            raise ValueError("The pretrained tokenizer has no descriptor token range")
+        if getattr(self, "metadata", None) is None:
+            self.metadata = self._get_metadata(args)
+        self._init_user_tag_idx(args, descriptor_capacity=descriptor_range.max_value)
+        self._init_user_tag_beatmap_descriptors(args)
 
     def save_pretrained(self, save_directory: str, **kwargs):
         """Save the tokenizer to the given directory as a JSON file."""
@@ -764,6 +957,7 @@ class Tokenizer(PushToHubMixin):
             "num_mapper_classes": self.num_mapper_classes,
             "beatmap_descriptors": self.beatmap_descriptors,
             "descriptor_idx": self.descriptor_idx,
+            "tag_id_to_descriptor_idx": self.tag_id_to_descriptor_idx,
             "num_descriptor_classes": self.num_descriptor_classes,
             "num_cs_classes": self.num_cs_classes,
         }
@@ -808,6 +1002,11 @@ class Tokenizer(PushToHubMixin):
             self.beatmap_descriptors = {int(k): v for k, v in state_dict["beatmap_descriptors"].items()}
         if "descriptor_idx" in state_dict:
             self.descriptor_idx = state_dict["descriptor_idx"]
+        if "tag_id_to_descriptor_idx" in state_dict:
+            self.tag_id_to_descriptor_idx = {
+                int(tag_id): int(descriptor_id)
+                for tag_id, descriptor_id in state_dict["tag_id_to_descriptor_idx"].items()
+            }
         if "num_descriptor_classes" in state_dict:
             self.num_descriptor_classes = state_dict["num_descriptor_classes"]
         if "num_cs_classes" in state_dict:

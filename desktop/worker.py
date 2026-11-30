@@ -49,6 +49,10 @@ def _compose_config(payload):
             value = [ContextType[name] for name in value]
         setattr(cfg, key, value)
     cfg.use_server = False
+    # Inference resolves the device and falls back to fp32 when native CUDA bf16
+    # is unavailable. Keep that hardware probing entirely in this subprocess.
+    if getattr(cfg, "precision", None) == "auto":
+        cfg.precision = "bf16"
     return model, cfg
 
 
@@ -86,8 +90,24 @@ class ModelCache:
     @staticmethod
     def _path_key(value):
         if not value:
-            return ""
-        return value.as_posix() if isinstance(value, Path) else str(value)
+            return "", ()
+        name = value.as_posix() if isinstance(value, Path) else str(value)
+        path = Path(value)
+        fingerprints = []
+        try:
+            if path.is_file():
+                stat = path.stat()
+                fingerprints.append((path.name, stat.st_mtime_ns, stat.st_size))
+            elif path.is_dir():
+                for entry in sorted(path.rglob("*")):
+                    if entry.is_file():
+                        stat = entry.stat()
+                        fingerprints.append((entry.relative_to(path).as_posix(), stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            # A checkpoint may be replaced while it is being inspected. Do not
+            # confuse a partial fingerprint with the last successfully loaded one.
+            fingerprints.append(("<unavailable>", None, None))
+        return name, tuple(fingerprints)
 
     def _compute_main_key(self, cfg):
         from osuT5.osuT5.utils import (
@@ -136,8 +156,8 @@ class ModelCache:
     @staticmethod
     def _compute_diff_key(cfg):
         return (
-            str(cfg.diff_ckpt or ""),
-            str(cfg.diff_refine_ckpt or ""),
+            ModelCache._path_key(cfg.diff_ckpt),
+            ModelCache._path_key(cfg.diff_refine_ckpt),
             str(cfg.device),
             bool(cfg.compile),
         )
@@ -264,7 +284,7 @@ class ModelCache:
         if needs_diff and self.diff_model is None:
             diff_model, diff_tokenizer = inference.load_diff_model(cfg.diff_ckpt, cfg.diffusion, cfg.device)
             refine_model = None
-            if os.path.exists(cfg.diff_refine_ckpt):
+            if cfg.diff_refine_ckpt and os.path.exists(cfg.diff_refine_ckpt):
                 refine_model = inference.load_diff_model(cfg.diff_refine_ckpt, cfg.diffusion, cfg.device)[0]
             if cfg.compile:
                 import torch
@@ -346,10 +366,13 @@ def serve(stdin=None, cache=None):
                 sys.stdout.flush()
                 detail = str(exc).strip()
                 message = f"Generation failed: {detail}" if detail else "Generation failed. See the log for details."
-                print(
-                    "\n" + DONE_PREFIX + json.dumps({"status": "failed", "message": message}, ensure_ascii=False),
-                    flush=True,
-                )
+            # Leave the except block first so its traceback no longer retains
+            # failed-request tensors when collection and empty_cache run.
+            cache._release_device_memory()
+            print(
+                "\n" + DONE_PREFIX + json.dumps({"status": "failed", "message": message}, ensure_ascii=False),
+                flush=True,
+            )
     finally:
         cache.unload()
     return 0

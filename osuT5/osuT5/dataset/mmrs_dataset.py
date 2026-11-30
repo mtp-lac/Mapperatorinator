@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import random
 from multiprocessing.managers import Namespace
@@ -96,18 +97,35 @@ class MmrsDataset(IterableDataset):
 
     @staticmethod
     def _get_sample_weights(sample_weights_path):
-        if not os.path.exists(sample_weights_path):
+        if not sample_weights_path or not os.path.exists(sample_weights_path):
             return None
 
         # Load the sample weights csv to a dictionary
-        with open(sample_weights_path, "r") as f:
-            sample_weights = {int(line.split(",")[0]): np.clip(float(line.split(",")[1]), 0.1, 10) for line in
-                              f.readlines()}
-            # Normalize the weights so the mean is 1
-            mean = sum(sample_weights.values()) / len(sample_weights)
-            sample_weights = {k: v / mean for k, v in sample_weights.items()}
+        sample_weights = {}
+        with open(sample_weights_path, "r", encoding="utf-8") as f:
+            for line_num, raw_line in enumerate(f, start=1):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                parts = line.split(",")
+                if len(parts) < 2:
+                    raise ValueError(f"Invalid sample weight line {line_num} in {sample_weights_path}: {raw_line!r}")
+                beatmap_id = int(parts[0].strip())
+                raw_weight = float(parts[1].strip())
+                if not math.isfinite(raw_weight):
+                    raise ValueError(
+                        f"Non-finite sample weight on line {line_num} for beatmap {beatmap_id}: {parts[1]!r}"
+                    )
+                sample_weights[beatmap_id] = float(np.clip(raw_weight, 0.1, 10.0))
 
-        return sample_weights
+        if not sample_weights:
+            return None
+
+        # Normalize the weights so the mean is 1
+        mean = sum(sample_weights.values()) / len(sample_weights)
+        if not math.isfinite(mean) or mean <= 0:
+            raise ValueError(f"Invalid sample weight normalization mean ({mean}) in {sample_weights_path}")
+        return {k: v / mean for k, v in sample_weights.items()}
 
     def __iter__(self):
         filtered_metadata = self._get_filtered_metadata()
@@ -232,18 +250,31 @@ class BeatmapDatasetIterable(SequenceDatasetMixin):
         # StarRating is an array that gives the difficulty for speeds.
         # Linearly interpolate between the two closest speeds
         star_ratings = beatmap_metadata["StarRating"]
-        if isinstance(star_ratings, (int, float)):
-            return float(star_ratings)
-        n = len(star_ratings)
+        map_label = getattr(beatmap_metadata, "name", None)
+        if isinstance(star_ratings, (int, float, np.number)) and not isinstance(star_ratings, bool):
+            value = float(star_ratings)
+            if not math.isfinite(value):
+                raise ValueError(f"Non-finite StarRating for beatmap {map_label}: {star_ratings!r}")
+            return value
+        try:
+            values = [float(v) for v in star_ratings]
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid StarRating for beatmap {map_label}: {star_ratings!r}") from exc
+        if not values or not all(math.isfinite(v) for v in values):
+            raise ValueError(f"Non-finite or empty StarRating for beatmap {map_label}: {star_ratings!r}")
+        n = len(values)
         if n == 5:
             speed_ratios = [0.5, 0.75, 1.0, 1.25, 1.5]
         elif n == 7:
             speed_ratios = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
         elif n == 1:
-            return float(star_ratings[0])
+            return values[0]
         else:
             speed_ratios = np.linspace(0.5, 2.0, n)
-        return float(np.interp(speed, speed_ratios, star_ratings))
+        result = float(np.interp(speed, speed_ratios, values))
+        if not math.isfinite(result):
+            raise ValueError(f"Non-finite interpolated StarRating for beatmap {map_label}: {result!r}")
+        return result
 
     def _get_next_tracks(self) -> Generator[dict, None, None]:
         for beatmapset_id in self.metadata.index.get_level_values(0).unique():
@@ -282,8 +313,11 @@ class BeatmapDatasetIterable(SequenceDatasetMixin):
             # Randomly select a context type with probabilities of context_weights
             context_info = random.choices(self.args.context_types, weights=self.args.context_weights)[0]
 
-            # It's important to copy the context_info because we will modify it, and we don't want to permanently change the config
-            context_info = context_info.copy()
+            # Deep-copy nested context lists so singleton GD removal never mutates args.context_types.
+            context_info = {
+                key: list(val) if isinstance(val, list) else val
+                for key, val in context_info.items()
+            }
 
             if ContextType.GD in context_info["in"] and len(set_metadata) <= 1:
                 context_info["in"].remove(ContextType.GD)
@@ -298,11 +332,15 @@ class BeatmapDatasetIterable(SequenceDatasetMixin):
         beatmap_path = self.path / "data" / beatmap_metadata["BeatmapSetFolder"] / beatmap_metadata["BeatmapFile"]
         frames, frame_times = self._get_frames(audio_samples)
         osu_beatmap = Beatmap.from_path(beatmap_path)
+        parquet_beatmap_id = (
+            int(i[-1] if isinstance(i, tuple) else i)
+            if i is not None else osu_beatmap.beatmap_id
+        )
 
-        def add_special_data(data, beatmap_metadata, beatmap: Beatmap):
+        def add_special_data(data, beatmap_metadata, beatmap: Beatmap, beatmap_id: Optional[int] = None):
             gamemode = beatmap_metadata["ModeInt"]
             data["gamemode"] = gamemode
-            data["beatmap_id"] = beatmap.beatmap_id
+            data["beatmap_id"] = parquet_beatmap_id if beatmap_id is None else beatmap_id
             data["beatmap_idx"] = beatmap_metadata["BeatmapIdx"]
             data["difficulty"] = self._get_difficulty(beatmap_metadata, speed)
             sub_date = beatmap_metadata["SubmittedDate"]
@@ -334,7 +372,12 @@ class BeatmapDatasetIterable(SequenceDatasetMixin):
                     "BeatmapFile"]
                 other_beatmap = Beatmap.from_path(other_beatmap_path)
                 data["events"], data["event_times"] = self.parser.parse(other_beatmap, speed, None, flip)
-                add_special_data(data["extra"], other_metadata, other_beatmap)
+                other_name = other_metadata.name
+                other_id = (
+                    int(other_name[-1] if isinstance(other_name, tuple) else other_name)
+                    if other_name is not None else other_beatmap.beatmap_id
+                )
+                add_special_data(data["extra"], other_metadata, other_beatmap, beatmap_id=other_id)
             elif context == ContextType.MAP:
                 data["events"], data["event_times"] = self.parser.parse(osu_beatmap, speed, None, flip)
             elif context == ContextType.KIAI:
@@ -359,7 +402,10 @@ class BeatmapDatasetIterable(SequenceDatasetMixin):
 
         if self.sample_weights is not None:
             extra_data["sample_weights"] = torch.tensor(
-                self.sample_weights.get(osu_beatmap.beatmap_id, 1.0),
+                self.sample_weights.get(
+                    parquet_beatmap_id,
+                    self.sample_weights.get(osu_beatmap.beatmap_id, 1.0),
+                ),
                 dtype=torch.float32,
             )
 
