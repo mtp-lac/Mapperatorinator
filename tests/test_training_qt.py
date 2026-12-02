@@ -93,6 +93,8 @@ class TrainingPageTests(unittest.TestCase):
         }
         requests = []
         self.page.import_requested.connect(requests.append)
+        self.page.source_type.setCurrentIndex(self.page.source_type.findData("lazer"))
+        self.page.source_path.setText(result["source_path"])
         self.page.dataset_path.setText(str(Path(tempfile.gettempdir()) / "dataset"))
         with patch("desktop.dataset_picker.DatasetPickerDialog") as dialog_type:
             dialog_type.return_value.exec.return_value = 1
@@ -116,6 +118,8 @@ class TrainingPageTests(unittest.TestCase):
         self.page.dataset_path.setText(str(source.parent / "dataset"))
         for change in ("path", "type"):
             with self.subTest(change=change):
+                self.page.source_type.setCurrentIndex(self.page.source_type.findData("stable"))
+                self.page.source_path.setText(str(source))
                 with patch("desktop.dataset_picker.DatasetPickerDialog") as dialog_type:
                     dialog_type.return_value.exec.return_value = 1
                     dialog_type.return_value.picker_result.return_value = result
@@ -146,6 +150,8 @@ class TrainingPageTests(unittest.TestCase):
         self.page.config_editor.setPlainText(
             "# Custom training notes\nenable_lora: true\ndata:\n  add_descriptors: false\n"
             "custom: 'preserve this value' # keep this note\n")
+        self.page.source_type.setCurrentIndex(self.page.source_type.findData("map_folder"))
+        self.page.source_path.setText(str(source))
         self.page.dataset_path.setText(str(source.parent / "dataset"))
         requests = []
         self.page.import_requested.connect(requests.append)
@@ -174,6 +180,8 @@ class TrainingPageTests(unittest.TestCase):
             "metadata_overrides": overrides, "tags_metadata": None,
         }
         with tempfile.TemporaryDirectory() as tmp:
+            self.page.source_type.setCurrentIndex(self.page.source_type.findData("map_folder"))
+            self.page.source_path.setText(str(source))
             self.page.dataset_path.setText(str(Path(tmp) / "fresh-dataset"))
             requests = []
             self.page.import_requested.connect(requests.append)
@@ -189,6 +197,22 @@ class TrainingPageTests(unittest.TestCase):
             self.assertEqual(len(requests), 1)
             self.assertIsInstance(requests[0].get("tags_metadata"), dict)
             self.assertTrue(requests[0]["tags_metadata"].get("tags"))
+
+    def test_choose_maps_requires_non_osz_source_and_path(self):
+        self.page.source_type.setCurrentIndex(self.page.source_type.findData("osz"))
+        self.assertFalse(self.page.choose_maps_button.isEnabled())
+        with patch("desktop.dataset_picker.DatasetPickerDialog") as dialog_type:
+            self.page._open_dataset_picker()
+        dialog_type.assert_not_called()
+        self.assertIn("Map picking is available", self.page.validation_label.text())
+
+        self.page.source_type.setCurrentIndex(self.page.source_type.findData("lazer"))
+        self.assertTrue(self.page.choose_maps_button.isEnabled())
+        self.page.source_path.setText("")
+        with patch("desktop.dataset_picker.DatasetPickerDialog") as dialog_type:
+            self.page.choose_maps_button.click()
+        dialog_type.assert_not_called()
+        self.assertIn("source path", self.page.validation_label.text().lower())
 
     def test_failed_stop_request_shows_error_and_allows_retry(self):
         self.page.job._running = True

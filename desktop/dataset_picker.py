@@ -97,14 +97,14 @@ from dataclasses import asdict
 from pathlib import Path
 import threading
 
-from PyQt6.QtCore import QObject, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import QObject, QSettings, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QComboBox,
     QDialog,
-    QFileDialog,
-    QFormLayout,
-    QGroupBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -116,6 +116,7 @@ from PyQt6.QtWidgets import (
 )
 
 from desktop import lazer_reader, osu_api, training_library
+from desktop.core import ROOT
 from desktop.dataset_picker_model import (
     DatasetPickerModel,
     MembershipFilterProxy,
@@ -125,9 +126,20 @@ from desktop.dataset_picker_model import (
 )
 from desktop.training_library import LibraryError, ScanCancelled, mapset_identity
 
-__all__ = ["DatasetPickerDialog", "OperationCancelled", "scan_catalog"]
+__all__ = [
+    "DatasetPickerDialog",
+    "OperationCancelled",
+    "WorkerThread",
+    "run_off_thread",
+    "scan_catalog",
+]
 
 _KNOWN_KINDS = ("stable", "lazer", "map_folder")
+_SOURCE_KIND_LABELS = {
+    "stable": "osu!Stable Songs folder",
+    "lazer": "osu!lazer installation",
+    "map_folder": "Prepared map folder",
+}
 
 # Worker threads are deliberately unparented and kept module-referenced so a
 # dialog (or its owner) can be destroyed without ever deleting a running
@@ -149,6 +161,7 @@ class _WorkerThread(QThread):
         self.cancel_event = threading.Event()
         self.result = None
         self.error = None
+        self.error_is_auth = False
         self.was_cancelled = False
 
     def run(self):
@@ -158,6 +171,10 @@ class _WorkerThread(QThread):
             self.was_cancelled = True
         except Exception as exc:  # surfaced verbatim on the GUI thread; osu_api
             self.error = str(exc) or type(exc).__name__  # never embeds secrets
+            self.error_is_auth = isinstance(exc, osu_api.OsuAuthError)
+
+
+WorkerThread = _WorkerThread
 
 
 class _ThreadReaper(QObject):
@@ -196,6 +213,23 @@ def _run_off_thread(thread, finished_handler):
     thread.finished.connect(_REAPER.reap)
     _THREADS.add(thread)
     thread.start()
+
+
+run_off_thread = _run_off_thread
+
+
+def _set_single_line_status(label: QLabel, text: str) -> None:
+    """Update a single-line status label and mirror full text in its tooltip."""
+    label.setText(text)
+    label.setToolTip(text)
+
+
+def _plain_vote_payload(payload) -> dict:
+    return {
+        "beatmap_id": payload.get("beatmap_id"),
+        "beatmapset_id": payload.get("beatmapset_id"),
+        "top_tag_ids": [dict(item) for item in (payload.get("top_tag_ids") or ())],
+    }
 
 
 def _safe_id(value) -> int:
@@ -376,22 +410,49 @@ def _fetch_votes(client_factory, targets, cancel) -> dict:
 
 
 class DatasetPickerDialog(QDialog):
-    """Pick difficulties/collections from a scanned local osu! library."""
+    """Dedicated Song & Collection Browser for a local osu! library."""
 
     scan_started = pyqtSignal()
     scan_finished = pyqtSignal()
-    connection_tested = pyqtSignal(bool)
     tags_fetched = pyqtSignal()
 
     _SEARCH_DEBOUNCE_MS = 150
+    _GEOMETRY_SETTINGS_KEY = "datasetPickerGeometry"
 
-    def __init__(self, parent=None, *, initial_source_type="stable", initial_source_path="",
-                 dataset_output="", scan_function=None, client_factory=None, credential_store=None,
-                 catalog_cache=None):
+    def __init__(
+        self,
+        parent=None,
+        *,
+        source_type=None,
+        source_path=None,
+        initial_source_type="stable",
+        initial_source_path="",
+        dataset_output="",
+        initial_selection=None,
+        initial_tag_names=None,
+        auto_scan=True,
+        persist_geometry=False,
+        scan_function=None,
+        client_factory=None,
+        credential_store=None,
+        catalog_cache=None,
+    ):
         super().__init__(parent)
         self.setWindowTitle("Choose maps / collections")
         self.setModal(True)
-        self.resize(920, 680)
+        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowMaximizeButtonHint)
+        self.setSizeGripEnabled(True)
+        icon_path = ROOT / "static" / "icon.png"
+        if self.windowIcon().isNull() and icon_path.is_file():
+            self.setWindowIcon(QIcon(str(icon_path)))
+        self.setMinimumSize(820, 560)
+        self._apply_default_size(parent)
+
+        resolved_kind = source_type if source_type is not None else initial_source_type
+        self._source_type = resolved_kind if resolved_kind in _KNOWN_KINDS else "stable"
+        resolved_path = source_path if source_path is not None else initial_source_path
+        self._source_path = str(resolved_path or "").strip()
+        self._persist_geometry = bool(persist_geometry)
         self._scan_function = scan_function or scan_catalog
         self._client_factory = client_factory
         self._credential_store = credential_store
@@ -400,7 +461,6 @@ class DatasetPickerDialog(QDialog):
         self._scan_thread = None
         self._search_thread = None
         self._api_thread = None
-        self._api_kind = None
         self._votes_context = None
         self._catalog_generation = 0
         self._shutting_down = False
@@ -409,77 +469,156 @@ class DatasetPickerDialog(QDialog):
         self._collections = []
         self._skipped = []
         self._collection_filter_keys = None
-        self._tag_names = {}       # numeric tag id -> community tag name
+        self._tag_names = dict(initial_tag_names or {})  # numeric tag id -> community tag name
+        self._pending_initial_selection = self._capture_initial_selection(initial_selection)
+        if self._pending_initial_selection:
+            self._tag_names.update(self._pending_initial_selection["tag_names"])
         self._model = DatasetPickerModel(prepare_picker_data([]))
+        if self._tag_names:
+            self._model.set_tag_dictionary(self._tag_names)
         self._proxy = MembershipFilterProxy()
         self._proxy.setSourceModel(self._model)
         self._build_ui()
         self._model.selectionChanged.connect(self._update_summary)
         self._model.overrideChanged.connect(lambda _key: self._update_summary())
-        self._model.editRejected.connect(self.message_label.setText)
+        self._model.editRejected.connect(lambda text: _set_single_line_status(self.message_label, text))
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(self._SEARCH_DEBOUNCE_MS)
         self._search_timer.timeout.connect(self._run_search)
-        initial_kind = initial_source_type if initial_source_type in _KNOWN_KINDS else "stable"
-        self.kind_combo.setCurrentIndex(max(0, self.kind_combo.findData(initial_kind)))
-        if initial_source_path:
-            self.path_edit.setText(str(initial_source_path))
-        self._update_kind_hint()
         self._update_collection_combo()
         self._update_summary()
+        if self._persist_geometry:
+            self._restore_geometry()
+        if auto_scan and self._source_path:
+            QTimer.singleShot(0, self._start_initial_scan)
+
+    def _apply_default_size(self, parent):
+        width, height = 1180, 860
+        screen = (parent.screen() if parent is not None else None) or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            if avail.width() > 0 and avail.height() > 0:
+                width = min(width, max(820, int(avail.width() * 0.92)))
+                height = min(height, max(560, int(avail.height() * 0.90)))
+        self.resize(width, height)
+
+    def _restore_geometry(self):
+        geometry = QSettings().value(self._GEOMETRY_SETTINGS_KEY)
+        if geometry:
+            self.restoreGeometry(geometry)
+
+    def _save_geometry(self):
+        if self._persist_geometry:
+            settings = QSettings()
+            settings.setValue(self._GEOMETRY_SETTINGS_KEY, self.saveGeometry())
+            settings.sync()
+
+    def _capture_initial_selection(self, initial_selection):
+        if not isinstance(initial_selection, dict):
+            return None
+        if initial_selection.get("source_type") != self._source_type:
+            return None
+        if str(initial_selection.get("source_path") or "").strip() != self._source_path:
+            return None
+        votes = {
+            str(key): _plain_vote_payload(payload)
+            for key, payload in (initial_selection.get("votes") or {}).items()
+            if isinstance(payload, dict) or hasattr(payload, "get")
+        }
+        overrides = {
+            str(key): (None if value is None else tuple(value))
+            for key, value in (initial_selection.get("overrides") or {}).items()
+        }
+        tag_names = {
+            int(tag_id): str(name)
+            for tag_id, name in (initial_selection.get("tag_names") or {}).items()
+        }
+        return {
+            "checked_keys": {str(key) for key in (initial_selection.get("checked_keys") or ())},
+            "votes": votes,
+            "overrides": overrides,
+            "tag_names": tag_names,
+        }
+
+    def selection_state(self) -> dict:
+        """Return a detached snapshot of checked maps, votes, and overrides for reopen."""
+        source_type, source_path = self._scanned_source or self._current_source()
+        return {
+            "source_type": source_type,
+            "source_path": source_path,
+            "checked_keys": set(self._model.state.checked_keys),
+            "votes": {key: _plain_vote_payload(payload) for key, payload in self._model.state.votes.items()},
+            "overrides": {
+                key: (None if value is None else tuple(value))
+                for key, value in self._model.state.overrides.items()
+            },
+            "tag_names": dict(self._tag_names),
+        }
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
-        root = QVBoxLayout(self)
-        root.setContentsMargins(16, 12, 16, 14)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        source_box = QGroupBox("Library source")
-        source_form = QFormLayout(source_box)
-        self.kind_combo = QComboBox()
-        for label, value in (
-            ("osu!Stable installation / Songs folder", "stable"),
-            ("osu!lazer installation", "lazer"),
-            ("Prepared map folder", "map_folder"),
-        ):
-            self.kind_combo.addItem(label, value)
-        source_form.addRow("Library kind", self.kind_combo)
-        self.path_widget, self.path_edit = self._path_row()
-        source_form.addRow("Library path", self.path_widget)
-        self.kind_hint = QLabel()
-        self.kind_hint.setObjectName("hint")
-        self.kind_hint.setWordWrap(True)
-        source_form.addRow("", self.kind_hint)
-        scan_row = QHBoxLayout()
-        self.scan_button = QPushButton("Scan library")
-        self.scan_button.clicked.connect(lambda: self._scan_clicked(force_refresh=False))
-        scan_row.addWidget(self.scan_button)
+        header = QFrame()
+        header.setObjectName("pickerHeader")
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(20, 14, 20, 14)
+        header_layout.setSpacing(16)
+
+        header_info = QVBoxLayout()
+        header_info.setSpacing(3)
+        title = QLabel("Choose maps / collections")
+        title.setObjectName("sectionTitle")
+        title.setStyleSheet("padding-top: 0;")
+        header_info.addWidget(title)
+
+        kind_label = _SOURCE_KIND_LABELS.get(self._source_type, self._source_type)
+        source_text = f"{kind_label}  ·  {self._source_path or 'No source path configured'}"
+        self.source_label = QLabel(source_text)
+        self.source_label.setObjectName("subtitle")
+        self.source_label.setToolTip(source_text)
+        self.source_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        header_info.addWidget(self.source_label)
+
+        self.scan_status = QLabel("Preparing library scan…" if self._source_path else "Choose a source path on the Dataset tab first.")
+        self.scan_status.setObjectName("hint")
+        self.scan_status.setWordWrap(False)
+        self.scan_status.setToolTip(self.scan_status.text())
+        header_info.addWidget(self.scan_status)
+        header_layout.addLayout(header_info, 1)
+
         self.refresh_button = QPushButton("Refresh")
         self.refresh_button.setToolTip("Re-scan the library from disk, bypassing any cached catalog.")
-        self.refresh_button.clicked.connect(lambda: self._scan_clicked(force_refresh=True))
-        scan_row.addWidget(self.refresh_button)
-        self.scan_status = QLabel("Scan the library to list its difficulties.")
-        self.scan_status.setObjectName("hint")
-        self.scan_status.setWordWrap(True)
-        scan_row.addWidget(self.scan_status, 1)
-        source_form.addRow("", scan_row)
-        root.addWidget(source_box)
+        self.refresh_button.clicked.connect(lambda: self.rescan(force_refresh=True))
+        header_layout.addWidget(self.refresh_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        outer.addWidget(header)
+
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(20, 14, 20, 12)
+        body_layout.setSpacing(10)
 
         # The tree exists before the search row so the expand/collapse buttons
-        # can bind to it; addWidget/addLayout calls below fix the visual order.
+        # can bind to it; addLayout/addWidget calls below fix the visual order.
         self.results_tree = QTreeView()
         self.results_tree.setModel(self._proxy)
         self.results_tree.setEditTriggers(
             QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed)
+        self.results_tree.setAlternatingRowColors(True)
         self.results_tree.setUniformRowHeights(True)
+        self.results_tree.setMinimumHeight(300)
         self.results_tree.header().setStretchLastSection(True)
-        self.results_tree.setColumnWidth(0, 300)
-        self.results_tree.setColumnWidth(1, 190)
-        self.results_tree.setColumnWidth(2, 230)
-        self.results_tree.setColumnWidth(3, 150)
+        self.results_tree.setColumnWidth(0, 380)
+        self.results_tree.setColumnWidth(1, 230)
+        self.results_tree.setColumnWidth(2, 270)
+        self.results_tree.setColumnWidth(3, 160)
         self.results_tree.setItemDelegate(_OverrideColumnDelegate(self.results_tree))
 
         search_row = QHBoxLayout()
+        search_row.setSpacing(8)
         self.search_edit = QLineEdit()
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setPlaceholderText("Search title, artist, creator, difficulty, tags, ids…")
@@ -498,119 +637,65 @@ class DatasetPickerDialog(QDialog):
         self.collapse_button = QPushButton("Collapse all")
         self.collapse_button.clicked.connect(self.results_tree.collapseAll)
         search_row.addWidget(self.collapse_button)
-        root.addLayout(search_row)
-
-        root.addWidget(self.results_tree, 1)
-        self.kind_combo.currentIndexChanged.connect(lambda _index: self._update_kind_hint())
-        self.kind_combo.currentIndexChanged.connect(self._source_controls_changed)
-        self.path_edit.textChanged.connect(self._source_controls_changed)
+        body_layout.addLayout(search_row)
 
         collection_row = QHBoxLayout()
+        collection_row.setSpacing(8)
+        collection_label = QLabel("Collection")
+        collection_label.setObjectName("hint")
+        collection_row.addWidget(collection_label)
         self.collection_combo = QComboBox()
         self.collection_combo.setAccessibleName("Collections")
+        self.collection_combo.setMinimumWidth(260)
         self.collection_combo.currentIndexChanged.connect(self._on_collection_selected)
-        collection_row.addWidget(self.collection_combo, 1)
+        collection_row.addWidget(self.collection_combo)
         self.add_collection_button = QPushButton("Add collection to selection")
         self.add_collection_button.clicked.connect(self._add_collection_clicked)
         collection_row.addWidget(self.add_collection_button)
-        root.addLayout(collection_row)
         self.collection_status = QLabel()
         self.collection_status.setObjectName("hint")
-        self.collection_status.setWordWrap(True)
-        root.addWidget(self.collection_status)
+        self.collection_status.setWordWrap(False)
+        collection_row.addWidget(self.collection_status, 1)
+        body_layout.addLayout(collection_row)
 
+        body_layout.addWidget(self.results_tree, 1)
+        outer.addWidget(body, 1)
+
+        footer = QFrame()
+        footer.setObjectName("pickerFooter")
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(20, 12, 20, 14)
+        footer_layout.setSpacing(12)
+
+        status_col = QVBoxLayout()
+        status_col.setSpacing(2)
         self.summary_label = QLabel("No difficulties selected.")
-        self.summary_label.setWordWrap(True)
-        root.addWidget(self.summary_label)
+        self.summary_label.setWordWrap(False)
+        status_col.addWidget(self.summary_label)
+        self.message_label = QLabel()
+        self.message_label.setObjectName("hint")
+        self.message_label.setWordWrap(False)
+        status_col.addWidget(self.message_label)
+        self.api_status = self.message_label
+        footer_layout.addLayout(status_col, 1)
 
-        api_box = QGroupBox("osu! API — community tags (optional, app-only OAuth)")
-        api_form = QFormLayout(api_box)
-        self.client_id_edit = QLineEdit()
-        self.client_id_edit.setPlaceholderText("Numeric OAuth client id")
-        self.client_id_edit.setAccessibleName("osu! API client ID")
-        api_form.addRow("Client ID", self.client_id_edit)
-        self.client_secret_edit = QLineEdit()
-        self.client_secret_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.client_secret_edit.setClearButtonEnabled(True)
-        self.client_secret_edit.setPlaceholderText("OAuth client secret (stored in the OS keyring, never logged)")
-        self.client_secret_edit.setAccessibleName("osu! API client secret")
-        api_form.addRow("Client secret", self.client_secret_edit)
-        api_buttons = QHBoxLayout()
-        self.connect_button = QPushButton("Save & test connection")
-        self.connect_button.clicked.connect(self._connect_clicked)
-        api_buttons.addWidget(self.connect_button)
-        self.forget_button = QPushButton("Forget credentials")
-        self.forget_button.clicked.connect(self._forget_clicked)
-        api_buttons.addWidget(self.forget_button)
-        api_buttons.addStretch(1)
-        api_form.addRow("", api_buttons)
-        hint = ("Credentials are stored in your operating system's secure keyring; "
-                "they are never written to settings files, labels, or logs.")
-        if self._dataset_output:
-            hint += f" Imported tags are stored with the dataset: {self._dataset_output}/tags.json."
-        self.api_status = QLabel(hint)
-        self.api_status.setObjectName("hint")
-        self.api_status.setWordWrap(True)
-        api_form.addRow("", self.api_status)
         self.fetch_tags_button = QPushButton("Fetch community tags for selected maps")
         self.fetch_tags_button.setEnabled(False)
         self.fetch_tags_button.clicked.connect(self._fetch_votes_clicked)
-        api_form.addRow("", self.fetch_tags_button)
-        root.addWidget(api_box)
-
-        bottom = QHBoxLayout()
-        self.message_label = QLabel()
-        self.message_label.setObjectName("hint")
-        self.message_label.setWordWrap(True)
-        bottom.addWidget(self.message_label, 1)
+        footer_layout.addWidget(self.fetch_tags_button)
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.clicked.connect(self.reject)
-        bottom.addWidget(self.cancel_button)
-        self.import_button = QPushButton("Import selected maps")
+        footer_layout.addWidget(self.cancel_button)
+        self.import_button = QPushButton("Use selected maps")
         self.import_button.setObjectName("primary")
         self.import_button.setDefault(True)
         self.import_button.setEnabled(False)
         self.import_button.clicked.connect(self._import_clicked)
-        bottom.addWidget(self.import_button)
-        root.addLayout(bottom)
-
-    def _path_row(self):
-        widget = QWidget()
-        layout = QHBoxLayout(widget)
-        layout.setContentsMargins(0, 0, 0, 0)
-        edit = QLineEdit()
-        edit.setClearButtonEnabled(True)
-        edit.setAccessibleName("Library path")
-        browse = QPushButton("Browse…")
-        browse.clicked.connect(self._browse)
-        layout.addWidget(edit, 1)
-        layout.addWidget(browse)
-        return widget, edit
-
-    def _browse(self):
-        initial = self.path_edit.text().strip() or str(Path.home())
-        value = QFileDialog.getExistingDirectory(self, "Choose a library folder", initial)
-        if value:
-            self.path_edit.setText(value)
-
-    def _update_kind_hint(self):
-        kind = self.kind_combo.currentData()
-        self.kind_hint.setText({
-            "stable": "Scans the Songs folder recursively and resolves collection.db; import uses the checked .osu paths.",
-            "lazer": "Reads an offline snapshot of client.realm when osu!lazer is closed without modifying lazer files; import uses the checked difficulty checksums.",
-            "map_folder": "Scans a prepared folder tree of mapsets; import uses the checked .osu paths.",
-        }.get(kind, ""))
+        footer_layout.addWidget(self.import_button)
+        outer.addWidget(footer)
 
     def _current_source(self):
-        return (str(self.kind_combo.currentData() or ""), self.path_edit.text().strip())
-
-    def _source_controls_changed(self, *_args):
-        if self._scanned_source is not None:
-            if self._current_source() != self._scanned_source:
-                self.message_label.setText("The library source changed; scan it again before importing.")
-            elif self.message_label.text() == "The library source changed; scan it again before importing.":
-                self.message_label.clear()
-        self._refresh_buttons()
+        return (self._source_type, self._source_path)
 
     def _source_matches_catalog(self):
         return self._scanned_source is not None and self._current_source() == self._scanned_source
@@ -626,19 +711,28 @@ class DatasetPickerDialog(QDialog):
                 thread.cancel_event.set()
         self._scan_thread = None
         self._api_thread = None
-        self._api_kind = None
         self._scan_source = None
         self._refresh_buttons()
 
     def closeEvent(self, event):
+        self._save_geometry()
         self.shutdown()
         super().closeEvent(event)
 
+    def accept(self):
+        self._save_geometry()
+        super().accept()
+
     def reject(self):
+        self._save_geometry()
         self.shutdown()
         super().reject()
 
     # ------------------------------------------------------------------ scan
+    def _start_initial_scan(self):
+        if not self._shutting_down and self._scanned_source is None and self._scan_thread is None:
+            self.rescan(force_refresh=False)
+
     def _source_fingerprint(self, source_type, source_path):
         if source_type == "lazer":
             return lazer_reader.lazer_database_fingerprint(Path(source_path))
@@ -649,6 +743,23 @@ class DatasetPickerDialog(QDialog):
         self._catalog_generation += 1
         self._model.install(prepared, preserve_state=preserve_state)
         self._scanned_source = scan_source
+        if self._tag_names:
+            self._model.set_tag_dictionary(self._tag_names)
+        if self._pending_initial_selection is not None:
+            pending = self._pending_initial_selection
+            self._pending_initial_selection = None
+            if pending["tag_names"]:
+                self._tag_names.update(pending["tag_names"])
+                self._model.set_tag_dictionary(self._tag_names)
+            if pending["votes"]:
+                self._model.set_votes(pending["votes"])
+            if pending["overrides"]:
+                self._model.state.overrides = {
+                    key: value for key, value in pending["overrides"].items()
+                    if key in prepared.locations
+                }
+            if pending["checked_keys"]:
+                self._model.set_checked_keys(pending["checked_keys"], True)
         self._collections, self._skipped = collections, skipped
         self._collection_filter_keys = None
         self._update_collection_combo()
@@ -656,18 +767,19 @@ class DatasetPickerDialog(QDialog):
         message = f"{prefix} {len(prepared.records)} difficulties in {len(prepared.groups)} mapsets."
         if skipped:
             message += f" {len(skipped)} files skipped."
-        self.scan_status.setText(message)
+        _set_single_line_status(self.scan_status, message)
         self._restart_filters()
 
-    def _scan_clicked(self, force_refresh=False):
+    def rescan(self, *, force_refresh=False):
+        """Scan the bound library source (using cache unless force_refresh=True)."""
         if self._scan_thread is not None or self._shutting_down:
             return
-        source_type = self.kind_combo.currentData()
-        source_path = self.path_edit.text().strip()
+        source_type = self._source_type
+        source_path = self._source_path
         if not source_path:
-            self.scan_status.setText("Choose a library folder to scan first.")
+            _set_single_line_status(self.scan_status, "Choose a source path on the Dataset tab first.")
             return
-        scan_source = (str(source_type or ""), source_path)
+        scan_source = (source_type, source_path)
         cache = self._catalog_cache
         if cache is not None and not force_refresh:
             fingerprint = self._source_fingerprint(source_type, source_path)
@@ -695,7 +807,7 @@ class DatasetPickerDialog(QDialog):
         thread = _WorkerThread(operation)
         self._scan_thread = thread
         self._scan_source = scan_source
-        self.scan_status.setText(f"Scanning {source_type} library…")
+        _set_single_line_status(self.scan_status, f"Scanning {source_type} library…")
         self._refresh_buttons()
         self.scan_started.emit()
         _run_off_thread(thread, self._on_scan_finished)
@@ -713,9 +825,9 @@ class DatasetPickerDialog(QDialog):
             else ""
         )
         if thread.was_cancelled:
-            self.scan_status.setText("Library scan cancelled." + stale_note)
+            _set_single_line_status(self.scan_status, "Library scan cancelled." + stale_note)
         elif thread.error is not None:
-            self.scan_status.setText(f"Library scan failed: {thread.error}" + stale_note)
+            _set_single_line_status(self.scan_status, f"Library scan failed: {thread.error}" + stale_note)
         else:
             prepared, collections, skipped, stable_fp = thread.result
             if self._catalog_cache is not None and scan_source is not None and stable_fp is not None:
@@ -781,7 +893,7 @@ class DatasetPickerDialog(QDialog):
         if thread.was_cancelled:
             self._refresh_buttons()
         elif thread.error is not None:
-            self.message_label.setText(f"Search failed: {thread.error}")
+            _set_single_line_status(self.message_label, f"Search failed: {thread.error}")
             self._refresh_buttons()
         else:
             self._proxy.apply_matches(thread.result)
@@ -815,10 +927,10 @@ class DatasetPickerDialog(QDialog):
         return True
 
     def _update_expansion(self):
-        # Filtering exposes matching difficulties; the unfiltered view stays
-        # collapsed so mapsets remain compact, with the expansion controls on
-        # the search row for manual browsing.
-        if self._has_active_filter():
+        # Auto-expand mapsets only when a text search query is active so
+        # matched difficulties are visible immediately; filtering by collection
+        # alone keeps mapsets collapsed so large collections stay scannable.
+        if bool(self.search_edit.text().strip()):
             self.results_tree.expandAll()
         else:
             self.results_tree.collapseAll()
@@ -844,7 +956,7 @@ class DatasetPickerDialog(QDialog):
         finally:
             self.collection_combo.blockSignals(blocked)
         self._collection_filter_keys = None
-        self.collection_status.setText("")
+        _set_single_line_status(self.collection_status, "")
         self.add_collection_button.setEnabled(bool(self._collections))
 
     def _on_collection_selected(self, index):
@@ -853,14 +965,16 @@ class DatasetPickerDialog(QDialog):
         data = self.collection_combo.itemData(index)
         if data is None:
             self._collection_filter_keys = None
-            self.collection_status.setText("")
+            _set_single_line_status(self.collection_status, "")
         else:
             collection = self._collections[data]
             self._collection_filter_keys = set(collection["map_keys"])
-            self.collection_status.setText(
+            _set_single_line_status(
+                self.collection_status,
                 f"Collection “{collection['name']}”: {len(collection['map_keys'])} of "
                 f"{len(collection['hashes'])} hashes resolved in this scan, "
-                f"{len(collection['missing_hashes'])} missing.")
+                f"{len(collection['missing_hashes'])} missing.",
+            )
         self._restart_filters()
         self._update_summary()
 
@@ -870,21 +984,23 @@ class DatasetPickerDialog(QDialog):
         index = self.collection_combo.currentIndex()
         data = self.collection_combo.itemData(index)
         if data is None:
-            self.collection_status.setText("Choose a collection to add first.")
+            _set_single_line_status(self.collection_status, "Choose a collection to add first.")
             return
         collection = self._collections[data]
         newly = self._model.set_checked_keys(collection["map_keys"], True)
-        self.collection_status.setText(
+        _set_single_line_status(
+            self.collection_status,
             f"Added collection “{collection['name']}”: {len(collection['map_keys'])} maps available "
             f"in this scan ({newly} newly selected), {len(collection['missing_hashes'])} collection "
-            "hashes missing from the scan.")
+            "hashes missing from the scan.",
+        )
         self._update_summary()
 
     # --------------------------------------------------------------- summary
     def _update_summary(self):
         selected = list(self._model.selected_records)
         if not selected:
-            self.summary_label.setText("No difficulties selected.")
+            _set_single_line_status(self.summary_label, "No difficulties selected.")
         else:
             votes = overrides = 0
             mapsets = set()
@@ -900,7 +1016,7 @@ class DatasetPickerDialog(QDialog):
                 text += f" · community votes fetched for {votes}"
             if overrides:
                 text += f" · {overrides} tag overrides"
-            self.summary_label.setText(text + ".")
+            _set_single_line_status(self.summary_label, text + ".")
         self._refresh_buttons()
 
     def _refresh_buttons(self):
@@ -908,102 +1024,35 @@ class DatasetPickerDialog(QDialog):
         api_busy = self._api_thread is not None
         idle = not self._shutting_down
         selected = len(self._model.selected_keys)
-        self.scan_button.setEnabled(idle and not scanning)
-        self.scan_button.setText("Scanning…" if scanning else "Scan library")
-        self.refresh_button.setEnabled(idle and not scanning)
+        self.refresh_button.setEnabled(idle and not scanning and bool(self._source_path))
+        self.refresh_button.setText("Scanning…" if scanning else "Refresh")
         self.add_collection_button.setEnabled(idle and not scanning and bool(self._collections))
         self.import_button.setEnabled(
             idle and selected > 0 and not scanning and not api_busy and self._source_matches_catalog())
         self.fetch_tags_button.setEnabled(idle and selected > 0 and not api_busy and not scanning)
         self.fetch_tags_button.setText(
-            "Fetching…" if api_busy and self._api_kind == "votes"
-            else "Fetch community tags for selected maps")
-        self.connect_button.setEnabled(idle and not api_busy)
-        self.forget_button.setEnabled(idle and not api_busy)
+            "Fetching…" if api_busy else "Fetch community tags for selected maps")
 
     # -------------------------------------------------------------- osu! API
     def _default_client_factory(self):
         """API client bound to this dialog's credential store (OS keyring default)."""
         return osu_api.OsuApiClient(credential_store=self._credential_store)
 
-    def _connect_clicked(self):
-        if self._api_thread is not None or self._shutting_down:
-            return
-        client_id = self.client_id_edit.text().strip()
-        secret = self.client_secret_edit.text()
-        if not client_id.isdigit() or int(client_id) <= 0:
-            self.api_status.setText("Enter the numeric osu! OAuth client ID from your account's OAuth settings.")
-            return
-        if not secret.strip():
-            self.api_status.setText("Enter the osu! OAuth client secret; it is stored only in the OS keyring.")
-            return
-        store = self._credential_store
-        factory = self._client_factory or self._default_client_factory
-
-        def operation(_cancel):
-            osu_api.store_credentials(client_id, secret, store=store)
-            return factory().fetch_tags()
-
-        self._api_thread = _WorkerThread(operation)
-        self._api_kind = "connect"
-        self.api_status.setText("Storing credentials in the OS keyring and testing the osu! API connection…")
-        self._refresh_buttons()
-        _run_off_thread(self._api_thread, self._on_connect_finished)
-
-    def _on_connect_finished(self):
-        thread = self._api_thread
-        if thread is None:
-            return
-        self._api_thread = None
-        self._api_kind = None
-        if not self._shutting_down:
-            if thread.was_cancelled:
-                self.api_status.setText("Connection test cancelled.")
-                self.connection_tested.emit(False)
-            elif thread.error is not None:
-                self.api_status.setText(f"osu! API connection failed: {thread.error}")
-                self.connection_tested.emit(False)
-            else:
-                try:
-                    self._tag_names = osu_api.tag_dictionary_from_tags(thread.result or {})
-                except osu_api.OsuApiError as exc:
-                    self.api_status.setText(f"osu! API connection failed: {exc}")
-                    self.connection_tested.emit(False)
-                else:
-                    self._model.set_tag_dictionary(self._tag_names)
-                    self.client_secret_edit.clear()
-                    self.api_status.setText(
-                        f"Connected — {len(self._tag_names)} community tags available; "
-                        "credentials stored in the OS keyring.")
-                    self.connection_tested.emit(True)
-        self._refresh_buttons()
-
-    def _forget_clicked(self):
-        if self._api_thread is not None:
-            self.api_status.setText("Wait for the running API request to finish before forgetting credentials.")
-            return
-        try:
-            osu_api.clear_credentials(store=self._credential_store)
-        except osu_api.OsuApiError as exc:
-            self.api_status.setText(f"Could not forget credentials: {exc}")
-            return
-        self.client_id_edit.clear()
-        self.client_secret_edit.clear()
-        self.api_status.setText("Stored osu! API credentials were removed from the OS keyring.")
-
     def _fetch_votes_clicked(self):
         if self._api_thread is not None or self._shutting_down:
             return
         selected = list(self._model.selected_records)
         if not selected:
-            self.message_label.setText("Select at least one difficulty before fetching community tags.")
+            _set_single_line_status(self.message_label, "Select at least one difficulty before fetching community tags.")
             return
         targets = [record for record in selected
                    if _safe_id(record.get("set_id")) > 0 or _safe_id(record.get("map_id")) > 0]
         if not targets:
-            self.api_status.setText(
+            _set_single_line_status(
+                self.message_label,
                 "The selected difficulties have no online beatmap IDs, so community tags cannot be "
-                "fetched for them; add tag overrides manually instead.")
+                "fetched for them; add tag overrides manually instead.",
+            )
             return
         factory = self._client_factory or self._default_client_factory
 
@@ -1011,9 +1060,11 @@ class DatasetPickerDialog(QDialog):
             return _fetch_votes(factory, targets, cancel)
 
         self._api_thread = _WorkerThread(operation)
-        self._api_kind = "votes"
         self._votes_context = (self._scanned_source, self._catalog_generation)
-        self.api_status.setText(f"Fetching community tags for {len(targets)} selected difficulties…")
+        _set_single_line_status(
+            self.message_label,
+            f"Fetching community tags for {len(targets)} selected difficulties…",
+        )
         self._refresh_buttons()
         _run_off_thread(self._api_thread, self._on_votes_finished)
 
@@ -1022,16 +1073,24 @@ class DatasetPickerDialog(QDialog):
         if thread is None:
             return
         self._api_thread = None
-        self._api_kind = None
         votes_context = self._votes_context
         self._votes_context = None
         if not self._shutting_down:
             if votes_context != (self._scanned_source, self._catalog_generation):
-                self.api_status.setText("Ignored stale community tag response after library rescan.")
+                _set_single_line_status(
+                    self.message_label,
+                    "Ignored stale community tag response after library rescan.",
+                )
             elif thread.was_cancelled:
-                self.api_status.setText("Community tag fetch cancelled.")
+                _set_single_line_status(self.message_label, "Community tag fetch cancelled.")
             elif thread.error is not None:
-                self.api_status.setText(f"Community tag fetch failed: {thread.error}")
+                if thread.error_is_auth:
+                    _set_single_line_status(
+                        self.message_label,
+                        f"Configure osu! API OAuth credentials on the Training → Dataset tab ({thread.error})",
+                    )
+                else:
+                    _set_single_line_status(self.message_label, f"Community tag fetch failed: {thread.error}")
             else:
                 self._merge_votes(thread.result or {})
                 self.tags_fetched.emit()
@@ -1069,7 +1128,7 @@ class DatasetPickerDialog(QDialog):
                   f"matched ({len(errors)} request errors).")
         if errors:
             status += " " + str(errors[0])
-        self.api_status.setText(status)
+        _set_single_line_status(self.message_label, status)
         self._update_summary()
 
     # ---------------------------------------------------------------- result
@@ -1146,10 +1205,10 @@ class DatasetPickerDialog(QDialog):
     # ---------------------------------------------------------------- import
     def _import_clicked(self):
         if not self._model.selected_keys:
-            self.message_label.setText("Select at least one difficulty to import.")
+            _set_single_line_status(self.message_label, "Select at least one difficulty to import.")
             return
         if not self._source_matches_catalog():
-            self.message_label.setText("The library source changed; scan it again before importing.")
+            _set_single_line_status(self.message_label, "The library source changed; scan it again before importing.")
             self._refresh_buttons()
             return
         self.accept()

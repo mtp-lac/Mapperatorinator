@@ -15,6 +15,7 @@ import re
 from types import MappingProxyType
 
 from PyQt6.QtCore import QAbstractItemModel, QModelIndex, QSortFilterProxyModel, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QFont
 
 from desktop import training_library
 
@@ -383,6 +384,16 @@ class DatasetPickerModel(QAbstractItemModel):
                 f"MD5 {record.get('md5') or 'unknown'}",
                 str(record.get("path") or ""),
             ))
+        if role == Qt.ItemDataRole.FontRole and row is None:
+            font = QFont()
+            font.setBold(True)
+            return font
+        if role == Qt.ItemDataRole.ForegroundRole:
+            if row is None and index.column() == 1:
+                return QColor("#9ba3b6")
+            if row is not None and index.column() in (1, 2):
+                return QColor("#b8c0d4")
+            return None
         if role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole):
             return None
         if role == Qt.ItemDataRole.EditRole and (row is None or index.column() != 3):

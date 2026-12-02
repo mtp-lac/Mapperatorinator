@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -30,6 +31,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from desktop import osu_api
 from desktop.core import ROOT
 from desktop.training_core import (
     TRAINING_DEFAULTS,
@@ -146,8 +148,9 @@ class TrainingPage(QWidget):
     train_requested = pyqtSignal(dict)
     import_requested = pyqtSignal(dict)
     activity_changed = pyqtSignal()
+    connection_tested = pyqtSignal(bool)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, credential_store=None, client_factory=None):
         super().__init__(parent)
         from desktop.training_jobs import DatasetImportJob, TrainingJob
 
@@ -155,10 +158,16 @@ class TrainingPage(QWidget):
         self.import_job = DatasetImportJob(self)
         self._inference_busy = False
         self._stop_pending = False
+        self._shutting_down = False
         self._latest_progress = {}
         self._started_at = None
         self._picker_result = None
+        self._picker_selection_state = None
         self._picker_dialog = None
+        self._credential_store = credential_store
+        self._client_factory = client_factory
+        self._api_thread = None
+        self._tag_names = {}
         from desktop.training_library import CatalogCache
         self._catalog_cache = CatalogCache()
         self._build_ui()
@@ -190,6 +199,10 @@ class TrainingPage(QWidget):
         return self.job.running or self.import_job.running
 
     def shutdown(self):
+        self._shutting_down = True
+        if self._api_thread is not None:
+            self._api_thread.cancel_event.set()
+            self._api_thread = None
         dialog = self._picker_dialog
         if dialog is not None:
             dialog.shutdown()
@@ -363,6 +376,45 @@ class TrainingPage(QWidget):
         import_controls.addWidget(self.open_dataset_button)
         import_controls.addStretch(1)
         layout.addLayout(import_controls)
+
+        api_card = QFrame()
+        api_card.setObjectName("pickerCard")
+        api_card_layout = QVBoxLayout(api_card)
+        api_card_layout.setContentsMargins(16, 14, 16, 14)
+        api_card_layout.setSpacing(8)
+        api_heading = QLabel("osu! API — community tags (optional, app-only OAuth)")
+        api_heading.setObjectName("creditHeading")
+        api_card_layout.addWidget(api_heading)
+        api_form = self._form(api_card_layout)
+        self.client_id_edit = QLineEdit()
+        self.client_id_edit.setPlaceholderText("Numeric OAuth client id")
+        self.client_id_edit.setAccessibleName("osu! API client ID")
+        api_form.addRow("Client ID", self.client_id_edit)
+        self.client_secret_edit = QLineEdit()
+        self.client_secret_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.client_secret_edit.setClearButtonEnabled(True)
+        self.client_secret_edit.setPlaceholderText("OAuth client secret (stored in the OS keyring, never logged)")
+        self.client_secret_edit.setAccessibleName("osu! API client secret")
+        api_form.addRow("Client secret", self.client_secret_edit)
+        api_buttons = QHBoxLayout()
+        self.connect_button = QPushButton("Save && test connection")
+        self.connect_button.clicked.connect(self._connect_clicked)
+        api_buttons.addWidget(self.connect_button)
+        self.forget_button = QPushButton("Forget credentials")
+        self.forget_button.clicked.connect(self._forget_clicked)
+        api_buttons.addWidget(self.forget_button)
+        api_buttons.addStretch(1)
+        api_form.addRow("", api_buttons)
+        self.api_status = QLabel(
+            "Credentials are stored in your operating system's secure keyring; "
+            "they are never written to settings files, labels, or logs. "
+            "Community tags fetched in the map picker are saved to <dataset>/tags.json."
+        )
+        self.api_status.setObjectName("hint")
+        self.api_status.setWordWrap(True)
+        api_form.addRow("", self.api_status)
+        layout.addWidget(api_card)
+
         layout.addStretch(1)
         scroll.setWidget(content)
         outer.addWidget(scroll)
@@ -572,15 +624,25 @@ class TrainingPage(QWidget):
     def _refresh_activity(self):
         training = self.job.running
         importing = self.import_job.running
-        self.start_button.setEnabled(not (training or importing or self._inference_busy))
-        self.import_button.setEnabled(not (training or importing or self._inference_busy))
+        api_busy = self._api_thread is not None
+        busy = training or importing or self._inference_busy
+        self.start_button.setEnabled(not busy)
+        self.import_button.setEnabled(not busy)
         self.cancel_import_button.setVisible(importing)
         self.stop_button.setEnabled(training and not self._stop_pending)
         self.force_button.setEnabled(training)
-        self.tabs.widget(0).setEnabled(not (training or importing or self._inference_busy))
+        self.tabs.widget(0).setEnabled(not busy)
         self.tabs.widget(1).setEnabled(not training)
         self.tabs.widget(2).setEnabled(not training)
+        self._refresh_choose_maps_button()
+        self.connect_button.setEnabled(not self._shutting_down and not api_busy)
+        self.forget_button.setEnabled(not self._shutting_down and not api_busy)
         self.activity_changed.emit()
+
+    def _refresh_choose_maps_button(self):
+        busy = self.job.running or self.import_job.running or self._inference_busy
+        is_osz = self.source_type.currentData() == "osz"
+        self.choose_maps_button.setEnabled(not busy and not is_osz)
 
     def start_training(self, settings):
         if self.running or self._inference_busy:
@@ -739,7 +801,7 @@ class TrainingPage(QWidget):
         source_type = self.source_type.currentData()
         if source_type == "osz":
             self.source_path_widget.findChild(QLineEdit).setPlaceholderText("Choose one .osz file or a folder containing .osz files")
-            self.source_hint.setText("Archives are validated and extracted into a temporary folder before MMRS conversion.")
+            self.source_hint.setText("Archives are validated and extracted into a temporary folder before MMRS conversion. Map picking is unavailable for .osz archives.")
         elif source_type == "lazer":
             self.source_path_widget.findChild(QLineEdit).setPlaceholderText("Select the osu!lazer storage root")
             self.source_hint.setText("Close osu!lazer before scanning or importing; the importer snapshots client.realm read-only without modifying lazer files. Alternatively, export beatmaps via File > Export as .osz.")
@@ -749,10 +811,106 @@ class TrainingPage(QWidget):
         else:
             self.source_path_widget.findChild(QLineEdit).setPlaceholderText("Select a mapset folder or folder tree")
             self.source_hint.setText("Prepared folders should contain .osu files and the matching audio referenced by AudioFilename.")
+        self._refresh_choose_maps_button()
+
+    @staticmethod
+    def _normalized_source_key(source_type, source_path):
+        raw = str(source_path or "").strip()
+        try:
+            normalized = str(Path(os.path.expandvars(raw)).expanduser().resolve()) if raw else ""
+        except (OSError, RuntimeError, ValueError):
+            normalized = raw
+        return (str(source_type or ""), normalized)
+
+    def _matching_picker_selection(self, source_type, source_path):
+        state = self._picker_selection_state
+        if not isinstance(state, dict):
+            return None
+        if self._normalized_source_key(state.get("source_type"), state.get("source_path")) != self._normalized_source_key(source_type, source_path):
+            return None
+        return dict(state, source_type=source_type, source_path=source_path)
+
+    def _default_client_factory(self):
+        return osu_api.OsuApiClient(credential_store=self._credential_store)
+
+    def _connect_clicked(self):
+        if self._api_thread is not None or self._shutting_down:
+            return
+        client_id = self.client_id_edit.text().strip()
+        secret = self.client_secret_edit.text()
+        if not client_id.isdigit() or int(client_id) <= 0:
+            self.api_status.setText("Enter the numeric osu! OAuth client ID from your account's OAuth settings.")
+            return
+        if not secret.strip():
+            self.api_status.setText("Enter the osu! OAuth client secret; it is stored only in the OS keyring.")
+            return
+        from desktop.dataset_picker import WorkerThread, run_off_thread
+
+        store = self._credential_store
+        factory = self._client_factory or self._default_client_factory
+
+        def operation(_cancel):
+            osu_api.store_credentials(client_id, secret, store=store)
+            return factory().fetch_tags()
+
+        self._api_thread = WorkerThread(operation)
+        self.api_status.setText("Storing credentials in the OS keyring and testing the osu! API connection…")
+        self._refresh_activity()
+        run_off_thread(self._api_thread, self._on_connect_finished)
+
+    def _on_connect_finished(self):
+        thread = self._api_thread
+        if thread is None:
+            return
+        self._api_thread = None
+        if not self._shutting_down:
+            if thread.was_cancelled:
+                self.api_status.setText("Connection test cancelled.")
+                self.connection_tested.emit(False)
+            elif thread.error is not None:
+                self.api_status.setText(f"osu! API connection failed: {thread.error}")
+                self.connection_tested.emit(False)
+            else:
+                try:
+                    self._tag_names = osu_api.tag_dictionary_from_tags(thread.result or {})
+                except osu_api.OsuApiError as exc:
+                    self.api_status.setText(f"osu! API connection failed: {exc}")
+                    self.connection_tested.emit(False)
+                else:
+                    self.client_secret_edit.clear()
+                    self.api_status.setText(
+                        f"Connected — {len(self._tag_names)} community tags available; "
+                        "credentials stored in the OS keyring.")
+                    self.connection_tested.emit(True)
+        self._refresh_activity()
+
+    def _forget_clicked(self):
+        if self._api_thread is not None:
+            self.api_status.setText("Wait for the running API request to finish before forgetting credentials.")
+            return
+        try:
+            osu_api.clear_credentials(store=self._credential_store)
+        except osu_api.OsuApiError as exc:
+            self.api_status.setText(f"Could not forget credentials: {exc}")
+            return
+        self.client_id_edit.clear()
+        self.client_secret_edit.clear()
+        self._tag_names = {}
+        self.api_status.setText("Stored osu! API credentials were removed from the OS keyring.")
 
     def _open_dataset_picker(self):
         if self.running or self._inference_busy:
             self.validation_label.setText("Wait for the active job to finish before selecting maps.")
+            return
+        source_type = self.source_type.currentData()
+        if source_type not in {"stable", "lazer", "map_folder"}:
+            self.validation_label.setText(
+                "Map picking is available for osu!Stable, osu!lazer, and prepared map folders."
+            )
+            return
+        source_path = self.source_path.text().strip()
+        if not source_path:
+            self.validation_label.setText("Choose a source path before selecting maps.")
             return
         dialog = self._picker_dialog
         if dialog is not None:
@@ -762,17 +920,29 @@ class TrainingPage(QWidget):
             return
         from desktop.dataset_picker import DatasetPickerDialog
 
-        source_type = self.source_type.currentData()
         dialog = DatasetPickerDialog(
             self,
-            initial_source_type=source_type if source_type in {"stable", "lazer", "map_folder"} else "stable",
-            initial_source_path=self.source_path.text().strip(),
+            initial_source_type=source_type,
+            initial_source_path=source_path,
             dataset_output=self.dataset_path.text().strip(),
+            initial_selection=self._matching_picker_selection(source_type, source_path),
+            initial_tag_names=dict(self._tag_names),
+            persist_geometry=True,
+            credential_store=self._credential_store,
+            client_factory=self._client_factory,
             catalog_cache=self._catalog_cache,
         )
         self._picker_dialog = dialog
         try:
             if dialog.exec() == QDialog.DialogCode.Accepted:
+                dialog_tags = getattr(dialog, "_tag_names", None)
+                if isinstance(dialog_tags, dict) and dialog_tags:
+                    self._tag_names.update(dialog_tags)
+                selection_state_fn = getattr(dialog, "selection_state", None)
+                if callable(selection_state_fn):
+                    state = selection_state_fn()
+                    if isinstance(state, dict):
+                        self._picker_selection_state = state
                 self._apply_picker_result(dialog.picker_result())
         finally:
             dialog.shutdown()
@@ -833,6 +1003,7 @@ class TrainingPage(QWidget):
 
     def _clear_picker_selection(self):
         self._picker_result = None
+        self._picker_selection_state = None
         self.picker_status.setText("Whole-source import: every difficulty found under the source is imported.")
 
     def _update_backend_fields(self):
