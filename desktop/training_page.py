@@ -367,6 +367,12 @@ class TrainingPage(QWidget):
         metadata.addRow("Status written to MMRS metadata", self.dataset_status)
         metadata.addRow("Mapper user ID", self.mapper_id)
         metadata.addRow("Override year", self.dataset_year)
+        self.apply_metadata_to_all_statuses = QCheckBox("Apply metadata overrides to all statuses")
+        self.apply_metadata_to_all_statuses.setToolTip(
+            "By default, manual overrides apply to Pending, Graveyard, and Work in Progress maps. "
+            "Enable this to include every status in the current selection."
+        )
+        metadata.addRow("Manual override scope", self.apply_metadata_to_all_statuses)
         import_controls = QHBoxLayout()
         self.import_button = QPushButton("Build / append MMRS dataset")
         self.import_button.clicked.connect(self._request_import)
@@ -382,7 +388,7 @@ class TrainingPage(QWidget):
         api_card_layout = QVBoxLayout(api_card)
         api_card_layout.setContentsMargins(16, 14, 16, 14)
         api_card_layout.setSpacing(8)
-        api_heading = QLabel("osu! API — community tags (optional, app-only OAuth)")
+        api_heading = QLabel("osu! API — community tags and statuses (optional, app-only OAuth)")
         api_heading.setObjectName("creditHeading")
         api_card_layout.addWidget(api_heading)
         api_form = self._form(api_card_layout)
@@ -408,7 +414,8 @@ class TrainingPage(QWidget):
         self.api_status = QLabel(
             "Credentials are stored in your operating system's secure keyring; "
             "they are never written to settings files, labels, or logs. "
-            "Community tags fetched in the map picker are saved to <dataset>/tags.json."
+            "Community tags and statuses fetched in the map picker are synchronized when you build or append. "
+            "Community tags are saved to <dataset>/tags.json."
         )
         self.api_status.setObjectName("hint")
         self.api_status.setWordWrap(True)
@@ -1202,6 +1209,8 @@ class TrainingPage(QWidget):
             "status": self.dataset_status.currentData(),
             "mapper_id": self.mapper_id.text().strip(),
             "year": self.dataset_year.text().strip(),
+            "status_metadata": None,
+            "apply_metadata_to_all_statuses": self.apply_metadata_to_all_statuses.isChecked(),
         }
         if not request["source_path"]:
             self.validation_label.setText("Choose a dataset source first.")
@@ -1227,6 +1236,8 @@ class TrainingPage(QWidget):
                     request[key] = [str(value) for value in selected]
             overrides = picker.get("metadata_overrides")
             request["metadata_overrides"] = dict(overrides) if isinstance(overrides, dict) else {}
+            status_metadata = picker.get("status_metadata")
+            request["status_metadata"] = deepcopy(status_metadata) if isinstance(status_metadata, dict) else None
             if picker.get("tags_metadata"):
                 request["tags_metadata"] = picker["tags_metadata"]
             elif _has_curated_tag_overrides(request["metadata_overrides"]):

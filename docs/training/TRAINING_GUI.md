@@ -2,6 +2,8 @@
 
 The desktop app's **Training** page takes you from raw osu! maps to a trained LoRA adapter without touching the command line: build an MMRS dataset from local sources, edit the Hydra training configuration in a form or YAML editor, run locally or in Docker, and watch progress live. The trained adapter can then be selected on the Generation page.
 
+Start with the [step-by-step desktop training tutorial](TRAINING_GUI_TUTORIAL.md) to import your maps, run a short training check, and use the resulting adapter. This page provides the detailed interface reference.
+
 For the manual CLI/Docker workflow this page automates, see [DOCKER_TRAINING_SETUP.md](DOCKER_TRAINING_SETUP.md). For the upstream trainer itself, see the [training section of the main README](../../README.md#training).
 
 ---
@@ -31,7 +33,7 @@ For the manual CLI/Docker workflow this page automates, see [DOCKER_TRAINING_SET
 
 ## Requirements
 
-- **The desktop app itself:** `requirements-desktop.txt` installed in your Python environment (see [Desktop GUI](README.md#desktop-gui)). The window opens without PyTorch, but *training* needs a real training environment.
+- **The desktop app itself:** `requirements-desktop.txt` installed in your Python environment (see [Desktop GUI](../../README.md#desktop-gui)). The window opens without PyTorch, but *training* needs a real training environment.
 - **Local Python runtime:** the interpreter you select must have the repository's training dependencies (`torch`, `hydra`, `omegaconf`, `accelerate`, `transformers`, `peft`, `wandb`) and CUDA-enabled PyTorch if you want GPU training. The app probes all of these before starting.
 - **Docker runtimes:** Docker Desktop or a Docker Engine CLI on `PATH`. Existing/remote containers must already contain the repository, training dependencies, and your dataset  Efiles are never uploaded automatically.
 - **Dataset import:** standard library + pandas and a Parquet engine for folder/`.osz` sources. Stable collections use `slider`; saved osu! API credentials use `keyring` and the OS credential store. These packages are included in `requirements.txt`. Direct osu!lazer browsing and import use the compiled self-contained `LazerReader` helper (`tools/lazer_reader/dist/win-x64/LazerReader.exe`, built with `tools/lazer_reader/publish.ps1` or overridden via `MAPPERATORINATOR_LAZER_READER_EXE`) against a temporary read-only snapshot of `client.realm` taken only while osu!lazer is closed.
@@ -48,13 +50,13 @@ Select **Training** in the left navigation (fifth entry). The workspace switches
 
 The page has four tabs (**Dataset**, **Parameters**, **Runtime**, **Run monitor**) and a bottom action bar with the **Start LoRA training** button, a validation/status hint, and a **Cancel dataset import** button that only appears while an import is running.
 
-All settings persist across restarts via the OS application-settings storage (`trainingSettings`). On startup the app restores them and then attempts to [reconnect](#recovery-after-a-restart) to an unfinished container run.
+All saved form and runtime settings persist across restarts via the OS application-settings storage (`trainingSettings`). The **Apply metadata overrides to all statuses** checkbox is intentionally launch-local: it starts unchecked each time so a broad manual override is never enabled accidentally. On startup the app restores the other settings and then attempts to [reconnect](#recovery-after-a-restart) to an unfinished container run.
 
 ---
 
 ## Workflow overview
 
-1. **Dataset**  Eimport maps from osu!Stable Songs folders, prepared map folders, or `.osz` archives into a local MMRS dataset (`metadata.parquet` + `data/` mapset folders). Direct native osu!lazer database import is disabled pending the Realm safety proof. Imports are additive: run it again to append more maps.
+1. **Dataset**  Eimport maps from osu!Stable Songs folders, prepared map folders, or `.osz` archives into a local MMRS dataset (`metadata.parquet` + `data/` mapset folders). Native osu!lazer database import requires closing lazer and installing the compiled `LazerReader` helper. Imports are additive: run it again to append more maps.
 2. **Parameters**  Epick a preset from `configs/train/*.yaml`, tweak the common controls or the full Hydra YAML.
 3. **Runtime**  Echoose where training executes: local Python, Docker Compose, an existing container, or a remote Docker context.
 4. **Start LoRA training**  Ethe environment is probed, a run record is created, and a worker subprocess (local process or `docker exec`) launches the trainer.
@@ -107,9 +109,14 @@ The tag dictionary is saved beside the parquet as `tags.json`. Community-tag tra
 - **Mapper user ID**  Ewritten to metadata; `-1` (default) means unknown creator. Local scanning and conversion work offline; API enrichment is a separate action after selecting maps.
 - **Override year**  Eblank uses each `.osu` file's timestamp.
 
+When you fetch community tags for selected maps, the same API responses also retrieve difficulty and beatmapset statuses. Build / append synchronizes those fetched statuses for selected maps of every status; this is separate from manual overrides. By default, the manual **Status**, **Mapper ID**, and **Override year** values apply only when the map's effective status before overrides is Pending, Graveyard, or WIP. Other known statuses are preserved from manual changes. If no known fetched or saved status is available, the importer uses Graveyard as the fallback.
+
+**Apply metadata overrides to all statuses** lifts that restriction for the current Training-page session. It starts unchecked each time the application launches and applies only within the existing import selection; it does not expand the selected maps. Blank **Override year** leaves existing dates unchanged.
+
 ### Import behavior
 
-- **Build / append MMRS dataset** imports into the *Dataset output / training path* folder. Existing content is preserved: entries are deduplicated by content hash, and re-importing adds only new beatmaps.
+- **Build / append MMRS dataset** imports into the *Dataset output / training path* folder. Existing content is preserved: entries are deduplicated by content hash, and re-importing adds only new beatmaps. Selecting already-imported difficulties can still refresh their fetched status, eligible manual metadata, and tag metadata; this reports zero added maps/mapsets while preserving IDs and copied files.
+- **Metadata precedence** uses fetched difficulty status, then fetched beatmapset status, then saved difficulty status, then saved beatmapset status, with Graveyard as the final unknown fallback. Failed requests preserve the last known record; a successful response whose status fields are all unknown still participates in fallback resolution.
 - Imports run on a background thread in the UI process with cooperative cancellation at safe boundaries  Ea cancelled import never leaves a partially written dataset behind.
 - On completion the status line reports maps/mapsets added, the dataset total, and the number skipped; skipped entries with reasons are listed in the monitor log.
 - `.osz` archives are treated as untrusted input: all entries are checked for zip-slip, absolute paths, drive letters, UNC shares, `..`, symlinks/special files, and collisions. Only maps and their resolved audio are staged, with portable filenames and bounded declared/actual sizes. Unused videos and storyboard assets are omitted, so unused Windows-invalid asset names do not prevent import. Malformed maps are reported individually; an unsafe or corrupt archive is rejected without leaving partial files. Import staging uses the destination volume. Source files are never modified.
@@ -159,6 +166,8 @@ The GUI requires `enable_lora: true` in the effective configuration  Eit is en
 ---
 
 ## Runtime tab
+
+For setup commands and complete field examples, follow the tutorial's [existing local container](TRAINING_GUI_TUTORIAL.md#option-c-existing-local-container) and [existing remote container](TRAINING_GUI_TUTORIAL.md#option-d-existing-remote-container) instructions. It also covers [copying the trained adapter back](TRAINING_GUI_TUTORIAL.md#copy-an-adapter-from-an-existing-container).
 
 | Backend | Behavior |
 |---|---|
@@ -286,12 +295,12 @@ The training feature is split so the GUI process never imports PyTorch or Hydra:
 |---|---|
 | `desktop/training_page.py` | The Qt workspace: four tabs, control↔YAML sync, monitor widgets. Emits `train_requested` / `import_requested`. |
 | `desktop/dataset_picker.py` | Background local scans, difficulty and collection selection, API authentication, and per-difficulty tag review. |
-| `desktop/training_library.py` | Read-only Stable catalog, local search, and collection membership resolution; lazer catalog scans fail closed pending the Realm safety proof. |
+| `desktop/training_library.py` | Read-only Stable/lazer catalog, local search, and collection membership resolution; lazer scans use a temporary Realm snapshot and the compiled `LazerReader` helper. |
 | `desktop/osu_api.py` | App-only OAuth, token refresh, API payload normalization, and OS credential storage. |
 | `desktop/training_jobs.py` | Async controllers. `TrainingJob` runs the probe ↁEspawn ↁEstream ↁEreconcile state machine over `QProcess`; `DatasetImportJob` runs imports on a `QThread`. |
 | `desktop/training_backends.py` | Pure command builders for the four backends: argv-list commands only, explicit `docker --context` everywhere, host↔target path mapping, run-scoped cancel/status scripts. Never executes anything itself. |
 | `desktop/training_core.py` | Settings defaults, persistence, validation, YAML parsing, and the MMRS preflight split counter. PyQt-free. |
-| `desktop/training_datasets.py` | The offline MMRS importer (Stable/folders/`.osz`) with archive hardening, dedup, atomic commit, and rollback; native lazer database roots fail closed pending the Realm safety proof. PyQt- and model-free. |
+| `desktop/training_datasets.py` | The offline MMRS importer (Stable/lazer/folders/`.osz`) with archive hardening, dedup, atomic commit, and rollback; native lazer imports verify selected maps and audio from the hash store. PyQt- and model-free. |
 | `desktop/training_worker.py` | Subprocess entry point: composes Hydra config, enforces LoRA, runs the preflight, saves `resolved-config.yaml`, writes pid/stop/status files, and calls `run_training()`. |
 | `osuT5/osuT5/utils/train_events.py` | Stdlib-only JSON-line event emitter and live stop-request plumbing (`TORII_TRAIN_STOP_FILE` / `TORII_TRAIN_STOP_REQUEST`), atomic status file. |
 | `osuT5/osuT5/utils/train_utils.py` | Trainer integration: stop flag checked and reduced across ranks every microbatch, including gradient-accumulation steps, checkpoint-on-stop, rank-coordinated checkpoint saves. |
@@ -323,7 +332,7 @@ The training feature is split so the GUI process never imports PyTorch or Hydra:
 | `Select a container name or ID` / explicit dataset path required | Existing/remote backends need both; paths must already exist inside the container. |
 | Run status "Connection lost  Erun status unknown" | The Docker connection dropped mid-run. Reopen the app to reconnect, or check the container manually; recovery commands are in the log. |
 | CUDA out of memory | Lower `lora.r` (e.g. 16 ↁE8) and/or microbatch; see the 6 GB settings above. |
-| Lazer database access | Native scanning/import is disabled pending the concurrent Realm safety proof; export `.osz` files or use a Stable/prepared folder. |
+| Lazer database access | Close osu!lazer before scanning/importing and ensure the compiled `LazerReader` helper is available; alternatively, export `.osz` files or use a Stable/prepared folder. |
 | W&B `NativeCommandError` in console output | Harmless  EW&B writes to stderr; training continues. |
 
 ---

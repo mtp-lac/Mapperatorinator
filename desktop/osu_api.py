@@ -431,14 +431,17 @@ def normalize_beatmapset(payload, *, tag_dictionary=None, include_raw=False) -> 
     """Normalize GET /api/v2/beatmapsets/{id} into a plain snake_case dict.
 
     Shape: ``id``, ``title``, ``title_unicode``, ``artist``, ``artist_unicode``,
-    ``creator``, ``user_id``, ``status``, ``tags`` (the mapper-supplied string,
-    kept verbatim), ``mapper_tags`` (derived token list), and ``beatmaps``.
+    ``creator``, ``user_id``, ``status``, ``ranked``, ``tags`` (the mapper-supplied
+    string, kept verbatim), ``mapper_tags`` (derived token list), and ``beatmaps``.
     Each beatmap keeps ``id``, ``beatmapset_id``, ``mode``, ``version``,
-    ``difficulty_rating`` and ``top_tag_ids`` — the per-difficulty community tag
-    votes as ``[{"tag_id": int, "count": int}, ...]`` sorted by count descending
-    (missing votes normalize to an empty list). When ``tag_dictionary`` is given
-    (an id->name mapping or a /api/v2/tags payload) each entry also carries
-    ``tag_name``. ``include_raw=True`` adds the untouched payload as "raw".
+    ``difficulty_rating``, ``status``, ``ranked`` and ``top_tag_ids`` — the
+    per-difficulty community tag votes as ``[{"tag_id": int, "count": int}, ...]``
+    sorted by count descending (missing votes normalize to an empty list).
+    Difficulty and parent ``status`` (string) / ``ranked`` (integer) remain
+    independent; missing or null values normalize to None, and Pending code 0
+    is retained. No status fallback is applied here. When ``tag_dictionary`` is
+    given (an id->name mapping or a /api/v2/tags payload) each vote entry also
+    carries ``tag_name``. ``include_raw=True`` adds the untouched payload as "raw".
     """
     if not isinstance(payload, dict):
         raise OsuApiError("osu! API returned an unexpected beatmapset payload: expected an object")
@@ -460,6 +463,7 @@ def normalize_beatmapset(payload, *, tag_dictionary=None, include_raw=False) -> 
         "creator": _optional_text(payload.get("creator"), "beatmapset creator"),
         "user_id": _optional_int(payload.get("user_id"), "beatmapset user_id"),
         "status": _optional_text(payload.get("status"), "beatmapset status"),
+        "ranked": _optional_int(payload.get("ranked"), "beatmapset ranked"),
         "tags": tags,
         "mapper_tags": _split_mapper_tags(tags),
         "beatmaps": [_normalize_beatmap_entry(entry, tag_names) for entry in beatmaps],
@@ -472,8 +476,10 @@ def normalize_beatmapset(payload, *, tag_dictionary=None, include_raw=False) -> 
 def normalize_beatmap(payload, *, tag_dictionary=None, include_raw=False) -> dict:
     """Normalize GET /api/v2/beatmaps/lookup?id={id} into a plain snake_case dict.
 
-    Same per-beatmap shape as normalize_beatmapset entries, plus ``beatmapset``
-    (the nested, normalized beatmapset when the API included it). The nested
+    Same per-beatmap shape as normalize_beatmapset entries, including the
+    difficulty's own ``status`` and ``ranked``, plus ``beatmapset`` (the nested,
+    normalized beatmapset with its separate ``status`` and ``ranked`` when the
+    API included it). Missing or null status fields normalize to None. The nested
     object never carries its own "raw" copy; ``include_raw=True`` attaches the
     untouched lookup payload once under "raw" on the outer dict.
     """
@@ -502,6 +508,8 @@ def _normalize_beatmap_entry(entry, tag_names):
         "mode": _optional_text(entry.get("mode"), "beatmap mode"),
         "version": _optional_text(entry.get("version"), "beatmap version"),
         "difficulty_rating": _optional_float(entry.get("difficulty_rating"), "beatmap difficulty_rating"),
+        "status": _optional_text(entry.get("status"), "beatmap status"),
+        "ranked": _optional_int(entry.get("ranked"), "beatmap ranked"),
         "top_tag_ids": _normalize_top_tag_ids(entry.get("top_tag_ids"), tag_names),
     }
 

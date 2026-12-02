@@ -1,4 +1,4 @@
-"""Dialog for picking individual difficulties, collections, and tag metadata.
+"""Dialog for picking difficulties, collections, tags, and fetched status metadata.
 
 Opened from the Training page's Dataset tab via "Choose maps / collections…".
 The dialog scans a local osu! library asynchronously through the unified
@@ -6,10 +6,10 @@ The dialog scans a local osu! library asynchronously through the unified
 osu!lazer storage, or prepared map folders), lets the user search and check
 individual difficulties, filter by a collection, and add a whole collection to
 the selection (deduplicated, with the number of collection hashes missing from
-the scan reported). "Fetch community tags for selected maps" is an explicit
-action that queries the osu! API v2 off the UI thread and fills per-difficulty
-community votes, which are shown in their own column next to — never merged
-with — the mapper tags from the ``.osu`` metadata.
+the scan reported). "Fetch community tags / status" is an explicit
+action that queries the osu! API v2 off the UI thread and retrieves difficulty
+and mapset status alongside community votes. Votes appear in their own column
+next to — never merged with — the mapper tags from the ``.osu`` metadata.
 
 Result contract (``DatasetPickerDialog.picker_result``)
 ------------------------------------------------------
@@ -37,6 +37,14 @@ Result contract (``DatasetPickerDialog.picker_result``)
     an explicit null; the null reset publishes for offline difficulties too,
     because persisted metadata can carry a manual override for their checksum
     that only an explicit null patch clears.
+``status_metadata``
+    ``{md5: status_record}``, where each record contains ``status``, ``ranked``,
+    ``beatmapset_status``, and ``beatmapset_ranked``. Only selected local checksums
+    with a successful fetch contribute a record. Difficulty and parent
+    statuses remain separate, including unknown/absent values (``None``); the
+    importer resolves canonical strings/numeric codes and saved-status fallbacks.
+    Failed requests preserve prior successful records. No Graveyard fallback is
+    fabricated here, and status never enters the tag-only patches above.
 ``tags_metadata``
     ``None`` until community tags were fetched, then a payload shaped like the
     normalized ``GET /api/v2/tags`` dictionary the importer requires —
@@ -61,7 +69,7 @@ The tree is a ``QTreeView`` over a
 normalized and prepared once off the GUI thread
 (:func:`desktop.dataset_picker_model.prepare_picker_data`, grouped by
 :func:`desktop.training_library.mapset_identity`) and installed with a single
-model reset. Checked keys, community votes, and tag overrides live in the
+model reset. Checked keys, fetched votes/statuses, and tag overrides live in the
 model state instead of per-row widgets, so filtering can never detach a
 selection and a large catalog allocates no widget per row. Searches run
 :func:`desktop.dataset_picker_model.match_picker_data` on a worker after a
@@ -343,7 +351,17 @@ def scan_catalog(source_type, source_path, cancel):
 
 def _raise_if_cancelled(cancel):
     if cancel is not None and cancel():
-        raise OperationCancelled("Community tag fetch cancelled.")
+        raise OperationCancelled("Community tag/status fetch cancelled.")
+
+
+def _status_payload(beatmap, beatmapset):
+    """Keep difficulty and parent status separate; resolve fallbacks on import."""
+    return {
+        "status": beatmap.get("status"),
+        "ranked": beatmap.get("ranked"),
+        "beatmapset_status": beatmapset.get("status"),
+        "beatmapset_ranked": beatmapset.get("ranked"),
+    }
 
 
 def _absorb_beatmapset(payload, set_id, by_map_id, by_checksum):
@@ -361,6 +379,7 @@ def _absorb_beatmapset(payload, set_id, by_map_id, by_checksum):
             "beatmapset_id": beatmapset_id if isinstance(beatmapset_id, int) else set_id,
             "top_tag_ids": [item for item in (entry.get("top_tag_ids") or []) if isinstance(item, dict)],
             "checksum": checksums.get(entry.get("id")),
+            **_status_payload(entry, payload),
         }
         if record["beatmap_id"] is not None:
             by_map_id[record["beatmap_id"]] = record
@@ -369,7 +388,7 @@ def _absorb_beatmapset(payload, set_id, by_map_id, by_checksum):
 
 
 def _fetch_votes(client_factory, targets, cancel) -> dict:
-    """Fetch the tag dictionary and per-difficulty votes for the given maps."""
+    """Fetch the tag dictionary, votes, and map/set statuses for the given maps."""
     client = client_factory()
     tag_names = osu_api.tag_dictionary_from_tags(client.fetch_tags())
     set_ids, lookup_ids = [], []
@@ -399,6 +418,7 @@ def _fetch_votes(client_factory, targets, cancel) -> dict:
                 "beatmapset_id": payload.get("beatmapset_id") if isinstance(payload.get("beatmapset_id"), int) else None,
                 "top_tag_ids": [item for item in (payload.get("top_tag_ids") or []) if isinstance(item, dict)],
                 "checksum": checksum if isinstance(checksum, str) else None,
+                **_status_payload(payload, payload.get("beatmapset") or {}),
             }
             if record["beatmap_id"] is not None:
                 by_map_id[record["beatmap_id"]] = record
@@ -537,18 +557,22 @@ class DatasetPickerDialog(QDialog):
         return {
             "checked_keys": {str(key) for key in (initial_selection.get("checked_keys") or ())},
             "votes": votes,
+            "statuses": {str(key): dict(payload)
+                         for key, payload in (initial_selection.get("statuses") or {}).items()
+                         if isinstance(payload, dict) or hasattr(payload, "get")},
             "overrides": overrides,
             "tag_names": tag_names,
         }
 
     def selection_state(self) -> dict:
-        """Return a detached snapshot of checked maps, votes, and overrides for reopen."""
+        """Return detached selection, votes, statuses, and overrides for reopen."""
         source_type, source_path = self._scanned_source or self._current_source()
         return {
             "source_type": source_type,
             "source_path": source_path,
             "checked_keys": set(self._model.state.checked_keys),
             "votes": {key: _plain_vote_payload(payload) for key, payload in self._model.state.votes.items()},
+            "statuses": {key: dict(payload) for key, payload in self._model.state.statuses.items()},
             "overrides": {
                 key: (None if value is None else tuple(value))
                 for key, value in self._model.state.overrides.items()
@@ -679,7 +703,10 @@ class DatasetPickerDialog(QDialog):
         self.api_status = self.message_label
         footer_layout.addLayout(status_col, 1)
 
-        self.fetch_tags_button = QPushButton("Fetch community tags for selected maps")
+        self.fetch_tags_button = QPushButton("Fetch community tags / status")
+        self.fetch_tags_button.setToolTip(
+            "Fetch community votes and difficulty/mapset status for the selected maps, "
+            "regardless of status. Build / append saves fetched status for selected maps.")
         self.fetch_tags_button.setEnabled(False)
         self.fetch_tags_button.clicked.connect(self._fetch_votes_clicked)
         footer_layout.addWidget(self.fetch_tags_button)
@@ -753,6 +780,8 @@ class DatasetPickerDialog(QDialog):
                 self._model.set_tag_dictionary(self._tag_names)
             if pending["votes"]:
                 self._model.set_votes(pending["votes"])
+            if pending["statuses"]:
+                self._model.set_statuses(pending["statuses"])
             if pending["overrides"]:
                 self._model.state.overrides = {
                     key: value for key, value in pending["overrides"].items()
@@ -1031,7 +1060,7 @@ class DatasetPickerDialog(QDialog):
             idle and selected > 0 and not scanning and not api_busy and self._source_matches_catalog())
         self.fetch_tags_button.setEnabled(idle and selected > 0 and not api_busy and not scanning)
         self.fetch_tags_button.setText(
-            "Fetching…" if api_busy else "Fetch community tags for selected maps")
+            "Fetching…" if api_busy else "Fetch community tags / status")
 
     # -------------------------------------------------------------- osu! API
     def _default_client_factory(self):
@@ -1043,14 +1072,14 @@ class DatasetPickerDialog(QDialog):
             return
         selected = list(self._model.selected_records)
         if not selected:
-            _set_single_line_status(self.message_label, "Select at least one difficulty before fetching community tags.")
+            _set_single_line_status(self.message_label, "Select at least one difficulty before fetching community tags/status.")
             return
         targets = [record for record in selected
                    if _safe_id(record.get("set_id")) > 0 or _safe_id(record.get("map_id")) > 0]
         if not targets:
             _set_single_line_status(
                 self.message_label,
-                "The selected difficulties have no online beatmap IDs, so community tags cannot be "
+                "The selected difficulties have no online beatmap IDs, so community tags/status cannot be "
                 "fetched for them; add tag overrides manually instead.",
             )
             return
@@ -1063,7 +1092,7 @@ class DatasetPickerDialog(QDialog):
         self._votes_context = (self._scanned_source, self._catalog_generation)
         _set_single_line_status(
             self.message_label,
-            f"Fetching community tags for {len(targets)} selected difficulties…",
+            f"Fetching community tags and status for {len(targets)} selected difficulties…",
         )
         self._refresh_buttons()
         _run_off_thread(self._api_thread, self._on_votes_finished)
@@ -1079,10 +1108,10 @@ class DatasetPickerDialog(QDialog):
             if votes_context != (self._scanned_source, self._catalog_generation):
                 _set_single_line_status(
                     self.message_label,
-                    "Ignored stale community tag response after library rescan.",
+                    "Ignored stale community tag/status response after library rescan.",
                 )
             elif thread.was_cancelled:
-                _set_single_line_status(self.message_label, "Community tag fetch cancelled.")
+                _set_single_line_status(self.message_label, "Community tag/status fetch cancelled.")
             elif thread.error is not None:
                 if thread.error_is_auth:
                     _set_single_line_status(
@@ -1090,7 +1119,7 @@ class DatasetPickerDialog(QDialog):
                         f"Configure osu! API OAuth credentials on the Training → Dataset tab ({thread.error})",
                     )
                 else:
-                    _set_single_line_status(self.message_label, f"Community tag fetch failed: {thread.error}")
+                    _set_single_line_status(self.message_label, f"Community tag/status fetch failed: {thread.error}")
             else:
                 self._merge_votes(thread.result or {})
                 self.tags_fetched.emit()
@@ -1101,7 +1130,7 @@ class DatasetPickerDialog(QDialog):
         self._model.set_tag_dictionary(self._tag_names)
         by_map_id = result.get("by_map_id") or {}
         by_checksum = result.get("by_checksum") or {}
-        votes_by_key = {}
+        votes_by_key, statuses_by_key = {}, {}
         for key, record in zip(self._model.prepared.keys, self._model.prepared.records):
             fetched = by_map_id.get(_safe_id(record.get("map_id")))
             if fetched is None:
@@ -1121,9 +1150,11 @@ class DatasetPickerDialog(QDialog):
                 "beatmapset_id": fetched.get("beatmapset_id"),
                 "top_tag_ids": votes,
             }
+            statuses_by_key[key] = fetched
         self._model.set_votes(votes_by_key)
+        self._model.set_statuses(statuses_by_key)
         errors = result.get("errors") or []
-        status = (f"Fetched community tags: {len(votes_by_key)} of "
+        status = (f"Fetched community tags and status: {len(votes_by_key)} of "
                   f"{len(self._model.prepared.records)} scanned difficulties "
                   f"matched ({len(errors)} request errors).")
         if errors:
@@ -1150,6 +1181,7 @@ class DatasetPickerDialog(QDialog):
                                      if record.get("path")]),
             "selected_checksums": checksums or None,
             "metadata_overrides": self._model.metadata_overrides(),
+            "status_metadata": self._model.status_metadata(),
             "tags_metadata": self._build_tags_metadata(selected),
             "map_count": len(selected),
             "mapset_count": len(mapsets),

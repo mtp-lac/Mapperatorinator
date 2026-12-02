@@ -79,14 +79,15 @@ class FakeClient:
         names = tag_dictionary or {}
         payload = {
             "id": set_id, "title": "Song", "artist": "Artist", "creator": "Mapper",
-            "tags": "mapper unrelated",
+            "tags": "mapper unrelated", "status": "ranked", "ranked": 1,
             "beatmaps": [
                 {"id": 1000, "beatmapset_id": set_id, "mode": "osu", "version": "Insane",
-                 "difficulty_rating": 4.2,
+                 "difficulty_rating": 4.2, "status": "pending", "ranked": 0,
                  "top_tag_ids": [{"tag_id": 12, "count": 7, "tag_name": names.get(12)},
                                  {"tag_id": 34, "count": 2, "tag_name": names.get(34)}]},
                 {"id": 1001, "beatmapset_id": set_id, "mode": "osu", "version": "Easy",
-                 "difficulty_rating": 2.1, "top_tag_ids": []},
+                 "difficulty_rating": 2.1, "status": "loved", "ranked": 4,
+                 "top_tag_ids": []},
             ],
         }
         if include_raw:
@@ -328,6 +329,7 @@ class PickerDialogTests(unittest.TestCase):
                          [MAP_A["path"], MAP_B["path"], MAP_C["path"], MAP_NO_ID["path"]])
         self.assertEqual(result["selected_checksums"], [MD5_A, MD5_B, MD5_C, MD5_D])
         self.assertEqual(result["metadata_overrides"], {})
+        self.assertEqual(result["status_metadata"], {})
         self.assertIsNone(result["tags_metadata"])
         self.assertEqual(result["map_count"], 4)
         self.assertEqual(result["mapset_count"], 3)
@@ -418,6 +420,13 @@ class PickerDialogTests(unittest.TestCase):
         self.assertEqual(reopened.picker_result()["selected_checksums"], [MD5_A])
         self.assertEqual(self._display(MAP_A, 3, reopened), "12, 34")
         self.assertIn("aim ×7", self._display(MAP_A, 2, reopened))
+        expected = {"status": "pending", "ranked": 0,
+                    "beatmapset_status": "ranked", "beatmapset_ranked": 1}
+        self.assertEqual(reopened.picker_result()["status_metadata"], {MD5_A: expected})
+        self.assertIn(dataset_picker._map_key(MAP_B), reopened._model.state.statuses)
+        snapshot["statuses"][dataset_picker._map_key(MAP_A)]["status"] = "loved"
+        self.assertEqual(first.picker_result()["status_metadata"], {MD5_A: expected})
+        self.assertEqual(reopened.picker_result()["status_metadata"], {MD5_A: expected})
 
         different_source = self._make(
             initial_source_type="lazer",
@@ -428,6 +437,8 @@ class PickerDialogTests(unittest.TestCase):
         self._scan(different_source)
         self.assertIsNone(different_source.picker_result()["selected_checksums"])
         self.assertEqual(different_source.picker_result()["metadata_overrides"], {})
+        self.assertEqual(different_source._model.state.statuses, {})
+        self.assertEqual(different_source.picker_result()["status_metadata"], {})
 
     def test_fetch_community_tags_updates_votes_and_metadata_overrides(self):
         dialog = self._make(
@@ -456,6 +467,150 @@ class PickerDialogTests(unittest.TestCase):
         self.assertEqual(beatmap["mapper_tags"], ["mapper", "unrelated"])
         self.assertIsNone(beatmap["user_tag_overrides"])
         self.assertEqual(tags_metadata["beatmaps"][MD5_A]["beatmap_id"], 1000)
+        self.assertEqual(result["status_metadata"], {MD5_A: {
+            "status": "pending", "ranked": 0,
+            "beatmapset_status": "ranked", "beatmapset_ranked": 1}})
+        self.assertEqual(set(dialog._model.state.statuses),
+                         {dataset_picker._map_key(MAP_A), dataset_picker._map_key(MAP_B)})
+        self.assertIn("status", dialog.fetch_tags_button.text())
+        self.assertIn("selected maps", dialog.fetch_tags_button.toolTip())
+        dialog.clear_button.click()
+        self.assertEqual(dialog.picker_result()["status_metadata"], {})
+        self._check(MAP_B, dialog)
+        self.assertEqual(dialog.picker_result()["status_metadata"], {MD5_B: {
+            "status": "loved", "ranked": 4,
+            "beatmapset_status": "ranked", "beatmapset_ranked": 1}})
+
+    def test_lookup_status_fetch_keeps_parent_numeric_zero_and_successful_unknowns(self):
+        cases = [
+            ({"status": "pending", "ranked": 0}, {"status": "loved", "ranked": 4}),
+            ({"status": "unrecognized", "ranked": 0}, {"status": None, "ranked": 2}),
+            ({}, None),
+        ]
+        for difficulty, parent in cases:
+            with self.subTest(difficulty=difficulty, parent=parent):
+                calls = []
+
+                class LookupClient(FakeClient):
+                    def fetch_tags(self):
+                        return {"tags": []}
+
+                    def fetch_beatmapset(self, *args, **kwargs):
+                        raise AssertionError("A map without a set ID must use lookup")
+
+                    def fetch_beatmap(self, map_id, tag_dictionary=None, include_raw=False):
+                        calls.append((map_id, tag_dictionary, include_raw))
+                        return {"id": map_id, "beatmapset_id": 100, "top_tag_ids": [],
+                                "beatmapset": parent, "raw": {"checksum": MD5_A.upper()},
+                                **difficulty}
+
+                local = dict(MAP_A, set_id=-1, md5=MD5_A.upper())
+                dialog = self._make(scan_function=lambda kind, path, cancel: {"maps": [local]})
+                self._scan(dialog)
+                self._check(local, dialog)
+                fetched = dataset_picker._fetch_votes(LookupClient, [local], lambda: False)
+                self.assertEqual(calls, [(1000, {}, True)])
+                self.assertEqual(fetched["errors"], [])
+                self.assertIs(fetched["by_map_id"][1000], fetched["by_checksum"][MD5_A])
+                dialog._merge_votes(fetched)
+                expected = {"status": difficulty.get("status"), "ranked": difficulty.get("ranked"),
+                            "beatmapset_status": (parent or {}).get("status"),
+                            "beatmapset_ranked": (parent or {}).get("ranked")}
+                self.assertEqual(dialog.picker_result()["status_metadata"], {MD5_A: expected})
+                self.assertEqual(dialog.picker_result()["metadata_overrides"], {
+                    MD5_A: {"TopTagIds": [], "TopTagCounts": []}})
+                self.assertIsNone(dialog.picker_result()["tags_metadata"])
+
+    def test_set_status_matching_uses_local_md5_and_excludes_unselected_and_checksumless(self):
+        local = dict(MAP_A, md5=MD5_A.upper(), map_id=9999)
+        sibling = dict(MAP_B, map_id=-1)
+        checksumless = dict(MAP_C, md5="", map_id=1001, set_id=100)
+        dialog = self._make(
+            scan_function=lambda kind, path, cancel: {"maps": [local, sibling, checksumless]},
+            client_factory=FakeClient)
+        self._scan(dialog)
+        self._check(local, dialog)
+        self._check(checksumless, dialog)
+        dialog.fetch_tags_button.click()
+        _wait(dialog.tags_fetched)
+        self.assertEqual(set(dialog._model.state.statuses), {
+            dataset_picker._map_key(local), dataset_picker._map_key(sibling),
+            dataset_picker._map_key(checksumless)})
+        self.assertEqual(dialog.picker_result()["status_metadata"], {MD5_A: {
+            "status": "pending", "ranked": 0,
+            "beatmapset_status": "ranked", "beatmapset_ranked": 1}})
+        self._check(sibling, dialog)
+        self.assertEqual(set(dialog.picker_result()["status_metadata"]), {MD5_A, MD5_B})
+
+    def test_partial_fetch_failure_preserves_previous_status_and_votes(self):
+        class PartialClient(FakeClient):
+            fail_first_set = False
+            other_status = "qualified"
+
+            def fetch_beatmapset(self, set_id, tag_dictionary=None, include_raw=False):
+                if set_id == 100:
+                    if self.fail_first_set:
+                        raise OsuApiError("temporary local-fixture failure")
+                    return super().fetch_beatmapset(
+                        set_id, tag_dictionary=tag_dictionary, include_raw=include_raw)
+                return {"id": set_id, "status": "approved", "ranked": 2, "beatmaps": [{
+                    "id": 2000, "beatmapset_id": set_id, "status": self.other_status,
+                    "ranked": 3 if self.other_status == "qualified" else 4,
+                    "top_tag_ids": []}], "raw": {"beatmaps": [{"id": 2000, "checksum": MD5_C}]}}
+
+        client = PartialClient()
+        dialog = self._make(scan_function=lambda kind, path, cancel: CATALOG,
+                            client_factory=lambda: client)
+        self._scan(dialog)
+        self._check(MAP_A, dialog)
+        self._check(MAP_C, dialog)
+        dialog.fetch_tags_button.click()
+        _wait(dialog.tags_fetched)
+        previous_status = dialog.picker_result()["status_metadata"][MD5_A]
+        previous_votes = dialog.picker_result()["metadata_overrides"][MD5_A]
+        client.fail_first_set = True
+        client.other_status = "loved"
+        dialog.fetch_tags_button.click()
+        _wait(dialog.tags_fetched)
+        result = dialog.picker_result()
+        self.assertEqual(result["status_metadata"][MD5_A], previous_status)
+        self.assertEqual(result["metadata_overrides"][MD5_A], previous_votes)
+        self.assertEqual(result["status_metadata"][MD5_C], {
+            "status": "loved", "ranked": 4,
+            "beatmapset_status": "approved", "beatmapset_ranked": 2})
+        self.assertEqual(result["metadata_overrides"][MD5_C], {"TopTagIds": [], "TopTagCounts": []})
+        self.assertIn("1 request errors", dialog.message_label.text())
+        self.assertIn("beatmapset 100", dialog.message_label.text())
+
+    def test_lookup_failure_leaves_prior_status_and_votes_and_never_fabricates_success(self):
+        class LookupClient(FakeClient):
+            fail = False
+
+            def fetch_beatmap(self, map_id, tag_dictionary=None, include_raw=False):
+                if self.fail or map_id == 1001:
+                    raise OsuApiError("lookup unavailable in fixture")
+                return {"id": map_id, "beatmapset_id": 100, "status": "ranked", "ranked": 1,
+                        "beatmapset": {"status": "loved", "ranked": 4},
+                        "top_tag_ids": [{"tag_id": 12, "count": 7}]}
+
+        client = LookupClient()
+        maps = [dict(MAP_A, set_id=-1), dict(MAP_B, set_id=-1)]
+        dialog = self._make(scan_function=lambda kind, path, cancel: {"maps": maps},
+                            client_factory=lambda: client)
+        self._scan(dialog)
+        dialog.select_visible_button.click()
+        dialog.fetch_tags_button.click()
+        _wait(dialog.tags_fetched)
+        previous = dialog.picker_result()
+        self.assertEqual(set(previous["status_metadata"]), {MD5_A})
+        self.assertEqual(set(previous["metadata_overrides"]), {MD5_A})
+        self.assertNotIn(dataset_picker._map_key(MAP_B), dialog._model.state.votes)
+        client.fail = True
+        dialog.fetch_tags_button.click()
+        _wait(dialog.tags_fetched)
+        self.assertEqual(dialog.picker_result()["status_metadata"], previous["status_metadata"])
+        self.assertEqual(dialog.picker_result()["metadata_overrides"], previous["metadata_overrides"])
+        self.assertIn("2 request errors", dialog.message_label.text())
 
     def test_fetch_community_tags_surfaces_dataset_tab_guidance_on_auth_error(self):
         class MissingAuthClient:
@@ -507,17 +662,25 @@ class PickerDialogTests(unittest.TestCase):
 
         dialog = self._make(
             scan_function=lambda source_type, path, cancel: CATALOG,
-            client_factory=EmptyVotesClient,
+            client_factory=FakeClient,
             initial_tag_names={12: "aim", 34: "speed"},
         )
         self._scan(dialog)
         self._check(MAP_A, dialog)
         dialog.fetch_tags_button.click()
         _wait(dialog.tags_fetched)
+        self.assertEqual(dialog.picker_result()["metadata_overrides"][MD5_A]["TopTagIds"], [12, 34])
+        dialog._client_factory = EmptyVotesClient
+        dialog.fetch_tags_button.click()
+        _wait(dialog.tags_fetched)
 
         self.assertEqual(dialog.picker_result()["metadata_overrides"][MD5_A], {
             "TopTagIds": [], "TopTagCounts": [],
         })
+        self.assertEqual(dialog.picker_result()["status_metadata"], {MD5_A: {
+            "status": "pending", "ranked": 0,
+            "beatmapset_status": "ranked", "beatmapset_ranked": 1}})
+        self.assertEqual(self._display(MAP_A, 2, dialog), "no votes")
 
     def test_override_edits_validate_against_the_tag_dictionary(self):
         dialog = self._make(
@@ -668,6 +831,27 @@ class PickerDialogTests(unittest.TestCase):
             _wait(second.scan_finished)
             self.assertEqual(len(calls), 2)
 
+    def test_status_state_survives_same_source_refresh_prunes_removed_maps_and_resets_on_source_change(self):
+        catalog = {"maps": [MAP_A, MAP_B, MAP_C]}
+        dialog = self._make(scan_function=lambda kind, path, cancel: catalog,
+                            client_factory=FakeClient)
+        self._scan(dialog)
+        self._check(MAP_A, dialog)
+        dialog.fetch_tags_button.click()
+        _wait(dialog.tags_fetched)
+        known = dialog.picker_result()["status_metadata"]
+        self.assertEqual(set(dialog._model.state.statuses),
+                         {dataset_picker._map_key(MAP_A), dataset_picker._map_key(MAP_B)})
+        catalog["maps"] = [MAP_A, MAP_C]
+        self._scan(dialog)
+        self.assertEqual(dialog.picker_result()["status_metadata"], known)
+        self.assertEqual(set(dialog._model.state.statuses), {dataset_picker._map_key(MAP_A)})
+        dialog._source_path = "C:/other-library"
+        self._scan(dialog)
+        self.assertEqual(dialog._model.state.statuses, {})
+        self.assertEqual(dialog.picker_result()["status_metadata"], {})
+        self.assertIsNone(dialog.picker_result()["selected_checksums"])
+
     def test_stale_api_vote_response_is_discarded_after_catalog_replacement(self):
         gate = []
 
@@ -690,6 +874,8 @@ class PickerDialogTests(unittest.TestCase):
         gate.append(True)
         self.assertTrue(_spin_until(lambda: dialog._api_thread is None))
         self.assertEqual(dialog._model.state.votes, {})
+        self.assertEqual(dialog._model.state.statuses, {})
+        self.assertEqual(dialog.picker_result()["status_metadata"], {})
         self.assertIn("stale", dialog.message_label.text().lower())
 
 
@@ -1041,6 +1227,7 @@ class TrainingPickerIntegrationTests(unittest.TestCase):
             "selected_paths": ["C:/prepared/set/insane.osu", "C:/prepared/set/easy.osu"],
             "selected_checksums": [],
             "metadata_overrides": {},
+            "status_metadata": {},
             "tags_metadata": None,
             "map_count": 2,
             "mapset_count": 1,
@@ -1064,6 +1251,8 @@ class TrainingPickerIntegrationTests(unittest.TestCase):
                          ["C:/prepared/set/insane.osu", "C:/prepared/set/easy.osu"])
         self.assertEqual(request["selected_checksums"], [])
         self.assertEqual(request["metadata_overrides"], {})
+        self.assertEqual(request["status_metadata"], {})
+        self.assertIs(request["apply_metadata_to_all_statuses"], False)
         self.assertNotIn("tags_metadata", request)
         self.assertEqual(request["source_type"], "map_folder")
 
@@ -1078,9 +1267,12 @@ class TrainingPickerIntegrationTests(unittest.TestCase):
             }},
         }
         overrides = {MD5_A: {"TopTagIds": [12], "TopTagCounts": [7], "UserTagOverrides": [34]}}
+        statuses = {MD5_A: {"status": "pending", "ranked": 0,
+                            "beatmapset_status": "ranked", "beatmapset_ranked": 1}}
         self.page._apply_picker_result(self._result(
             source_type="lazer", source_path="C:/osu-lazer", selected_paths=[],
             selected_checksums=[MD5_A], metadata_overrides=overrides, tags_metadata=tags_metadata,
+            status_metadata=statuses,
         ))
         self.assertEqual(self.page.source_type.currentData(), "lazer")
         config = yaml.safe_load(self.page.settings()["config_yaml"])
@@ -1094,6 +1286,27 @@ class TrainingPickerIntegrationTests(unittest.TestCase):
         self.assertEqual(request["selected_paths"], [])
         self.assertEqual(request["metadata_overrides"], overrides)
         self.assertEqual(request["tags_metadata"], tags_metadata)
+        self.assertEqual(request["status_metadata"], statuses)
+        self.assertNotIn("api_metadata", request)
+
+    def test_status_only_picker_result_round_trips_without_forcing_tag_yaml(self):
+        statuses = {MD5_A: {"status": "ranked", "ranked": 1,
+                            "beatmapset_status": None, "beatmapset_ranked": None}}
+        self.page._apply_picker_result(self._result(
+            selected_checksums=[MD5_A], status_metadata=statuses))
+        self.page.apply_metadata_to_all_statuses.setChecked(True)
+        with patch.object(self.page, "import_requested") as signal:
+            self.page._request_import()
+        signal.emit.assert_called_once()
+        request = signal.emit.call_args[0][0]
+        self.assertEqual(request["status_metadata"], statuses)
+        self.assertIs(request["apply_metadata_to_all_statuses"], True)
+        self.assertNotIn("tags_metadata", request)
+        self.assertNotIn("api_metadata", request)
+        data = yaml.safe_load(self.page.settings()["config_yaml"]).get("data") or {}
+        self.assertNotIn("descriptor_source", data)
+        statuses[MD5_A]["status"] = "pending"
+        self.assertEqual(request["status_metadata"][MD5_A]["status"], "ranked")
 
     def test_yaml_patch_keeps_existing_comments_and_other_overrides(self):
         original = "# my notes\nenable_lora: true\noptim: {batch_size: 4}  # batch\n"
@@ -1119,6 +1332,7 @@ class TrainingPickerIntegrationTests(unittest.TestCase):
         self.assertNotIn("selected_paths", request)
         self.assertNotIn("selected_checksums", request)
         self.assertNotIn("metadata_overrides", request)
+        self.assertIsNone(request["status_metadata"])
 
     def test_non_dict_tags_metadata_does_not_patch_the_yaml(self):
         with patch("desktop.training_page._edit_yaml_field") as edit:

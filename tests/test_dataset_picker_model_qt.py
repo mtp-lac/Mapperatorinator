@@ -127,6 +127,54 @@ class DatasetPickerModelTests(unittest.TestCase):
         model.set_checked_keys({"md5:" + "b" * 32}, False)
         self.assertNotIn("b" * 32, model.metadata_overrides())
 
+    def test_status_metadata_uses_selected_local_md5s_and_detached_status_only_records(self):
+        checksumless = dict(MAP_C, md5="")
+        model = DatasetPickerModel(prepare_picker_data([
+            dict(MAP_A, md5="A" * 32), MAP_B, MAP_C, checksumless]))
+        a, b = "md5:" + "a" * 32, "md5:" + "b" * 32
+        path = "path:" + checksumless["path"]
+        pending = {"status": "pending", "ranked": 0,
+                   "beatmapset_status": "ranked", "beatmapset_ranked": 1}
+        loved = {"status": "loved", "ranked": 4,
+                 "beatmapset_status": "loved", "beatmapset_ranked": 4}
+        model.set_statuses({a: dict(pending, top_tag_ids=[], checksum="server checksum"),
+                            b: loved, path: pending,
+                            "md5:" + "f" * 32: pending})
+        loved["status"] = "changed after installation"
+        model.set_checked_keys(model.prepared.keys)
+        self.assertEqual(model.status_metadata(), {"a" * 32: pending, "b" * 32: {
+            "status": "loved", "ranked": 4,
+            "beatmapset_status": "loved", "beatmapset_ranked": 4}})
+        self.assertNotIn("md5:" + "f" * 32, model.state.statuses)
+        self.assertEqual(model.metadata_overrides(), {})
+        model.set_votes({a: {"top_tag_ids": []}})
+        self.assertEqual(model.metadata_overrides(), {
+            "a" * 32: {"TopTagIds": [], "TopTagCounts": []}})
+        result = model.status_metadata()
+        result["a" * 32]["ranked"] = 4
+        self.assertEqual(model.status_metadata()["a" * 32], pending)
+        model.set_checked_keys({a}, False)
+        self.assertEqual(set(model.status_metadata()), {"b" * 32})
+        model.set_checked_keys({a})
+        self.assertEqual(model.status_metadata()["a" * 32], pending)
+
+    def test_status_updates_distinguish_omitted_failed_keys_from_successful_unknowns(self):
+        model = DatasetPickerModel(prepare_picker_data([MAP_A, MAP_B]))
+        a, b = "md5:" + "a" * 32, "md5:" + "b" * 32
+        known = {"status": "ranked", "ranked": 1,
+                 "beatmapset_status": "loved", "beatmapset_ranked": 4}
+        unknown = {"status": None, "ranked": None,
+                   "beatmapset_status": None, "beatmapset_ranked": None}
+        model.set_checked_keys({a, b})
+        model.set_statuses({a: known})
+        model.set_statuses({})
+        self.assertEqual(model.status_metadata(), {"a" * 32: known})
+        model.set_statuses({b: {}})
+        self.assertEqual(model.status_metadata(), {"a" * 32: known, "b" * 32: unknown})
+        model.set_statuses({a: {"status": "unrecognized", "ranked": 0}})
+        self.assertEqual(model.status_metadata()["a" * 32], {
+            **unknown, "status": "unrecognized", "ranked": 0})
+
     def test_membership_filter_preserves_hidden_checks_and_parent_affects_hidden_children(self):
         prepared = prepare_picker_data([MAP_A, MAP_B, MAP_C])
         model = DatasetPickerModel(prepared)
@@ -196,6 +244,8 @@ class DatasetPickerModelTests(unittest.TestCase):
         model.setData(model.index_for_key("md5:" + "a" * 32, 3), "1")
         model.setData(model.index_for_key("md5:" + "b" * 32, 3), "none")
         model.set_votes({"md5:" + "b" * 32: {"top_tag_ids": []}})
+        model.set_statuses({"md5:" + letter * 32: {"status": "ranked", "ranked": 1}
+                            for letter in "abc"})
         previous = QPersistentModelIndex(model.index_for_key("md5:" + "a" * 32))
         replacement = prepare_picker_data([MAP_A, MAP_C])
         removed = model.install(replacement)
@@ -205,11 +255,18 @@ class DatasetPickerModelTests(unittest.TestCase):
         self.assertEqual(model.metadata_overrides(), {"a" * 32: {"UserTagOverrides": [1]}})
         self.assertNotIn("md5:" + "b" * 32, model.state.overrides)
         self.assertNotIn("md5:" + "b" * 32, model.state.votes)
+        self.assertEqual(set(model.state.statuses), {"md5:" + letter * 32 for letter in "ac"})
+        self.assertEqual(model.status_metadata(), {"a" * 32: {
+            "status": "ranked", "ranked": 1,
+            "beatmapset_status": None, "beatmapset_ranked": None}})
         self.assertFalse(proxy.apply_matches(match_picker_data(
             prepared, "Hard", generation=old_generation)))
         model.install(prepare_picker_data([MAP_A]), preserve_state=False)
         self.assertFalse(model.selected_keys)
         self.assertEqual(model.state.overrides, {})
+        self.assertEqual(model.state.votes, {})
+        self.assertEqual(model.state.statuses, {})
+        self.assertEqual(model.status_metadata(), {})
 
     def test_proxy_edit_updates_the_correct_source_difficulty(self):
         model = DatasetPickerModel(prepare_picker_data([MAP_A, MAP_B, MAP_C]))

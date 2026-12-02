@@ -95,6 +95,7 @@ import datetime as dt
 import hashlib
 import json
 import math
+import numbers
 import os
 import re
 import shutil
@@ -260,6 +261,9 @@ def _validate_id_start(id_start) -> int:
 
 _MD5_PATTERN = re.compile(r"[0-9a-fA-F]{32}")
 _OVERRIDE_COLUMNS = ("TopTagIds", "TopTagCounts", "UserTagOverrides")
+_STATUS_METADATA_COLUMNS = frozenset({
+    "status", "ranked", "beatmapset_status", "beatmapset_ranked",
+})
 
 
 def _validate_checksum(value, label: str) -> str:
@@ -267,6 +271,61 @@ def _validate_checksum(value, label: str) -> str:
     if not isinstance(value, str) or not _MD5_PATTERN.fullmatch(value.strip()):
         raise ValueError(f"{label} must be a 32-character hexadecimal MD5 checksum, got {value!r}")
     return value.strip().lower()
+
+
+def _validate_status_metadata(status_metadata) -> Optional[dict]:
+    """Validate checksum-keyed, status-only fetch results.
+
+    Status values intentionally remain permissive enough to represent an API
+    response whose status is missing or not yet understood.  Resolution to a
+    canonical status happens later, after saved metadata has been considered.
+    Numeric fields must still be numeric and may not be booleans; ``0`` is a
+    meaningful Pending code.
+    """
+    if status_metadata is None:
+        return None
+    if not isinstance(status_metadata, dict):
+        raise ValueError("status_metadata must map beatmap MD5 checksums to status records")
+    validated = {}
+    for raw_checksum, record in status_metadata.items():
+        checksum = _validate_checksum(raw_checksum, "status_metadata key")
+        if checksum in validated:
+            raise ValueError(f"status_metadata contains duplicate checksum {checksum}")
+        if not isinstance(record, dict):
+            raise ValueError(f"status_metadata[{checksum}] must be an object")
+        unknown = [str(key) for key in record if key not in _STATUS_METADATA_COLUMNS]
+        if unknown:
+            raise ValueError(
+                f"status_metadata[{checksum}] supports only status, ranked, "
+                f"beatmapset_status, and beatmapset_ranked (found: {', '.join(sorted(unknown))})")
+        entry = {}
+        for key in ("status", "beatmapset_status"):
+            if key in record:
+                value = record[key]
+                if value is not None and not isinstance(value, str):
+                    raise ValueError(f"status_metadata[{checksum}].{key} must be a string or None")
+                entry[key] = value
+        for key in ("ranked", "beatmapset_ranked"):
+            if key not in record:
+                continue
+            value = record[key]
+            if value is not None:
+                if isinstance(value, bool) or not isinstance(value, numbers.Real):
+                    raise ValueError(
+                        f"status_metadata[{checksum}].{key} must be a numeric code or None")
+                if not math.isfinite(float(value)) or int(value) != value:
+                    raise ValueError(
+                        f"status_metadata[{checksum}].{key} must be an integer code or None")
+                value = int(value)
+            entry[key] = value
+        validated[checksum] = entry
+    return validated
+
+
+def _validate_bool(value, label: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{label} must be a Boolean")
+    return value
 
 
 def _validate_selected_checksums(selected) -> Optional[frozenset]:
@@ -1287,6 +1346,80 @@ def _is_valid_api_patch_value(target: str, value) -> bool:
     return True
 
 
+def _known_status(value) -> Optional[str]:
+    """Resolve a canonical status string or numeric status code."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = value.strip().lower()
+        return value if value in STATUS_CODES else None
+    if isinstance(value, numbers.Real):
+        try:
+            if not math.isfinite(float(value)) or int(value) != value:
+                return None
+        except (OverflowError, ValueError):
+            return None
+        for name, code in STATUS_CODES.items():
+            if code == int(value):
+                return name
+    return None
+
+
+def _status_from_fields(record: Optional[dict], status_key: str = "status",
+                        code_key: str = "ranked") -> Optional[str]:
+    """Prefer a recognized status string, then its numeric code."""
+    if not isinstance(record, dict):
+        return None
+    status = _known_status(record.get(status_key))
+    return status if status is not None else _known_status(record.get(code_key))
+
+
+def _api_status_sources(api_data: Optional[dict]):
+    """Return difficulty and parent statuses from a legacy API payload."""
+    if not isinstance(api_data, dict):
+        return None, None
+    beatmap = api_data.get("beatmap", api_data)
+    if not isinstance(beatmap, dict):
+        return None, None
+    beatmapset = api_data.get("beatmapset", beatmap.get("beatmapset", {}))
+    if not isinstance(beatmapset, dict):
+        beatmapset = {}
+    return (_status_from_fields(beatmap), _status_from_fields(beatmapset))
+
+
+def _saved_status_sources(row) -> tuple[Optional[str], Optional[str]]:
+    """Read the independent difficulty and parent status pairs from a row."""
+    if row is None:
+        return None, None
+    return (_status_from_fields(dict(row), "Status", "Ranked"),
+            _status_from_fields(dict(row), "BeatmapSetStatus", "BeatmapSetRanked"))
+
+
+def _resolve_statuses(fetched_difficulty: Optional[str], fetched_set: Optional[str],
+                      saved_difficulty: Optional[str], saved_set: Optional[str]):
+    """Resolve effective, difficulty, and parent statuses.
+
+    Eligibility uses the first known status in the approved order.  The two
+    stored pairs retain independent known difficulty/parent values, filling a
+    missing pair from the effective status so every status has a matching code.
+    """
+    effective = next((value for value in (
+        fetched_difficulty, fetched_set, saved_difficulty, saved_set,
+    ) if value is not None), "graveyard")
+    difficulty = fetched_difficulty or saved_difficulty or effective
+    parent = fetched_set or saved_set or effective
+    return effective, difficulty, parent
+
+
+def _status_pair_patch(difficulty: str, parent: str) -> dict:
+    return {
+        "Status": difficulty,
+        "Ranked": STATUS_CODES[difficulty],
+        "BeatmapSetStatus": parent,
+        "BeatmapSetRanked": STATUS_CODES[parent],
+    }
+
+
 def _api_metadata_patch(api_data: Optional[dict]) -> dict:
     """Translate one API difficulty plus its parent set into MMRS columns."""
     if not isinstance(api_data, dict):
@@ -1330,11 +1463,13 @@ def _api_metadata_patch(api_data: Optional[dict]) -> dict:
                 patch[target] = beatmap[source]
     if "UserId" not in patch and "BeatmapSetUserId" in patch:
         patch["UserId"] = patch["BeatmapSetUserId"]
-    status = beatmapset.get("status", beatmap.get("status"))
-    if status in STATUS_CODES:
-        code = STATUS_CODES[status]
-        patch.update(Status=status, BeatmapSetStatus=status, Ranked=code,
-                     BeatmapSetRanked=code)
+    difficulty_status, parent_status = _api_status_sources(api_data)
+    if difficulty_status is not None or parent_status is not None:
+        # Preserve independently known difficulty and parent values while
+        # filling whichever side is missing from the effective fallback.
+        _, difficulty_status, parent_status = _resolve_statuses(
+            difficulty_status, parent_status, None, None)
+        patch.update(_status_pair_patch(difficulty_status, parent_status))
     top_tags = beatmap.get("top_tag_ids")
     if isinstance(top_tags, list):
         ids, counts = [], []
@@ -1450,8 +1585,66 @@ def _lowercase_checksum(value):
     return value.strip().lower() if isinstance(value, str) else None
 
 
+def _values_equal(left, right) -> bool:
+    """Compare parquet scalar/list cells without ambiguous numpy truth values."""
+    if left is right:
+        return True
+    if left is None or right is None:
+        return False
+    try:
+        if pd.isna(left) and pd.isna(right):
+            return True
+    except (TypeError, ValueError):
+        pass
+    if isinstance(left, (list, tuple, np.ndarray)) or isinstance(right, (list, tuple, np.ndarray)):
+        try:
+            return list(left) == list(right)
+        except TypeError:
+            return False
+    try:
+        result = left == right
+        return bool(result) if not isinstance(result, (list, tuple, np.ndarray)) else False
+    except (TypeError, ValueError):
+        return False
+
+
+def _changed_patch(row, patch: dict) -> dict:
+    """Keep only fields whose value differs from an existing row."""
+    return {column: value for column, value in patch.items()
+            if column not in row or not _values_equal(row[column], value)}
+
+
+_DATE_COLUMNS = frozenset({
+    "BeatmapSetLastUpdated", "RankedDate", "SubmittedDate", "LastUpdated",
+})
+
+
+def _metadata_timestamp(value):
+    """Normalize API/local timestamps before assigning into datetime columns."""
+    if value is None or value is pd.NaT:
+        return value
+    try:
+        parsed = pd.to_datetime(value, errors="raise", utc=True)
+    except (TypeError, ValueError, OverflowError):
+        return value
+    if pd.isna(parsed):
+        return pd.NaT
+    return parsed.tz_localize(None)
+
+
+def _manual_metadata_patch(status: str, status_code: int, user_id: int,
+                           stamp: Optional[str] = None) -> dict:
+    patch = _status_pair_patch(status, status)
+    patch.update(UserId=user_id, BeatmapSetUserId=user_id)
+    if stamp is not None:
+        patch.update(BeatmapSetLastUpdated=stamp, RankedDate=stamp,
+                     SubmittedDate=stamp, LastUpdated=stamp)
+    return patch
+
+
 def _write_metadata(meta_path: Path, existing, rows: list[dict], updates: Optional[dict] = None,
-                    overrides: Optional[dict] = None) -> None:
+                    overrides: Optional[dict] = None,
+                    status_updates: Optional[dict] = None) -> None:
     """Append rows and apply API refreshes and local overrides atomically.
 
     ``updates`` holds API metadata keyed by online beatmap id and refreshes both
@@ -1495,10 +1688,24 @@ def _write_metadata(meta_path: Path, existing, rows: list[dict], updates: Option
                     full[column] = [None] * len(full)
         map_ids = pd.to_numeric(full["Id"], errors="coerce")
         for beatmap_id, patch in updates.items():
-            for index in full.index[map_ids == int(beatmap_id)]:
+                for index in full.index[map_ids == int(beatmap_id)]:
+                    for column, value in patch.items():
+                        if _wipes_local_value(column, value, full.at[index, column]):
+                            continue
+                        if column in _DATE_COLUMNS:
+                            value = _metadata_timestamp(value)
+                        full.at[index, column] = value
+
+    if status_updates:
+        if "Checksum" not in full.columns:
+            raise ValueError("status_updates needs a Checksum column; "
+                             "this dataset metadata predates checksums")
+        checksums = full["Checksum"].map(_lowercase_checksum)
+        for checksum, patch in status_updates.items():
+            for index in full.index[checksums == checksum]:
                 for column, value in patch.items():
-                    if _wipes_local_value(column, value, full.at[index, column]):
-                        continue
+                    if column in _DATE_COLUMNS:
+                        value = _metadata_timestamp(value)
                     full.at[index, column] = value
     if overrides:
         if "Checksum" not in full.columns:
@@ -1574,7 +1781,9 @@ def _copy_file(source: Path, target: Path, cancel: Optional[CancelCallback],
 
 def _commit_dataset(output: Path, staged: Path, existing, rows: list[dict],
                     cancel: Optional[CancelCallback], updates: Optional[dict] = None,
-                    overrides: Optional[dict] = None, tags_metadata: Optional[dict] = None) -> None:
+                    overrides: Optional[dict] = None,
+                    tags_metadata: Optional[dict] = None,
+                    status_updates: Optional[dict] = None) -> None:
     """Publish new files with rollback; metadata replacement is the commit point.
 
     ``tags.json`` is staged before the commit point and removed/restored when
@@ -1633,7 +1842,8 @@ def _commit_dataset(output: Path, staged: Path, existing, rows: list[dict],
             _write_tags_metadata(tags_path, tags_metadata)
             published_tags = True
         if existing is not None or rows:
-            _write_metadata(output / "metadata.parquet", existing, rows, updates, overrides)
+            _write_metadata(output / "metadata.parquet", existing, rows, updates, overrides,
+                           status_updates)
     except BaseException:
         # Best-effort rollback: no cleanup failure may replace the original
         # error or stop the remaining run-created files from being removed.
@@ -1777,6 +1987,8 @@ def preview_import(sources, *, selected_checksums: Optional[Iterable[str]] = Non
 def import_dataset(sources, output, *, status: str = "ranked", user_id: int = -1,
                    year: Optional[int] = None, id_start: int = DEFAULT_ID_START,
                    api_metadata: Optional[dict] = None,
+                   status_metadata: Optional[dict] = None,
+                   apply_metadata_to_all_statuses: bool = False,
                    selected_checksums: Optional[Iterable[str]] = None,
                    metadata_overrides: Optional[dict] = None,
                    tags_metadata: Optional[dict] = None,
@@ -1811,6 +2023,12 @@ def import_dataset(sources, output, *, status: str = "ranked", user_id: int = -1
       same rollback-protected commit as ``metadata.parquet``.
     - ``api_metadata``: online beatmap id keyed payloads refreshing metadata on
       new and existing rows, never replacing the local file ``Checksum``.
+    - ``status_metadata``: local MD5 keyed fetched difficulty/parent status
+      fields. Status, mapper, and Year overrides target Pending, Graveyard,
+      and WIP by default; ``apply_metadata_to_all_statuses=True`` lifts that
+      restriction without changing selection. Numeric status code ``0`` is
+      valid Pending, and unknown fetched values fall through to saved metadata
+      before the final Graveyard fallback.
     """
     status = _validate_status(status)
     status_code = STATUS_CODES[status]
@@ -1819,6 +2037,9 @@ def import_dataset(sources, output, *, status: str = "ranked", user_id: int = -1
     id_start = _validate_id_start(id_start)
     selected = _validate_selected_checksums(selected_checksums)
     overrides = _validate_metadata_overrides(metadata_overrides)
+    status_records = _validate_status_metadata(status_metadata)
+    apply_metadata_to_all_statuses = _validate_bool(
+        apply_metadata_to_all_statuses, "apply_metadata_to_all_statuses")
     tags = _validate_tags_metadata(tags_metadata)
     limits = archive_limits or ArchiveLimits()
     output = Path(output).expanduser()
@@ -1851,15 +2072,20 @@ def import_dataset(sources, output, *, status: str = "ranked", user_id: int = -1
         # difficulty as a duplicate row under a new set id; the exact .osu
         # bytes identify a difficulty across runs.
         existing_checksums = set()
+        existing_by_checksum = {}
         if existing is not None and "Checksum" in existing.columns:
-            existing_checksums = {digest for digest in existing["Checksum"].map(_lowercase_checksum)
-                                  if digest}
+            for index, value in existing["Checksum"].items():
+                digest = _lowercase_checksum(value)
+                if digest:
+                    existing_checksums.add(digest)
+                    existing_by_checksum.setdefault(digest, existing.loc[index])
         identities = _existing_identities(existing, out_data, cancel)
         set_ids = IdAllocator(id_start, used_set_ids)
         map_ids = IdAllocator(id_start, used_map_ids)
 
         rows: list[dict] = []
         api_updates = {}
+        status_updates = {}
         added_sets = set()
         # Newly created sets only: ids of sets appended to are already in the
         # existing metadata (new ids never collide with allocated ones).
@@ -1868,6 +2094,7 @@ def import_dataset(sources, output, *, status: str = "ranked", user_id: int = -1
         units = _prepare_units(units, skipped, cancel)
         seen_checksums = set(existing_checksums)
         total_units = len(units)
+        eligible_statuses = {"pending", "graveyard", "wip"}
         for index, (folder, usable) in enumerate(units, 1):
             _check_cancel(cancel)
             _emit(progress, "importing", index, total_units)
@@ -1879,13 +2106,67 @@ def import_dataset(sources, output, *, status: str = "ranked", user_id: int = -1
                 if remote is not None and real_map > 0:
                     api_updates[real_map] = _api_metadata_patch(remote)
                 checksum = hashlib.md5(osu_path.read_bytes()).hexdigest()
-                if checksum in seen_checksums:
+                saved_row = existing_by_checksum.get(checksum)
+                if saved_row is None and checksum in seen_checksums:
                     skipped.append(ImportSkipped(str(osu_path), "already present in dataset"))
                     continue
-                stamp = _map_timestamp(osu_path, year)
-                if stamp is None:
+                status_record = None if status_records is None else status_records.get(checksum)
+                fetched_difficulty = fetched_set = None
+                if status_record is not None:
+                    fetched_difficulty = _status_from_fields(status_record)
+                    fetched_set = _status_from_fields(
+                        status_record, "beatmapset_status", "beatmapset_ranked")
+                elif remote is not None:
+                    fetched_difficulty, fetched_set = _api_status_sources(remote)
+                saved_difficulty, saved_set = _saved_status_sources(saved_row)
+                effective, resolved_difficulty, resolved_set = _resolve_statuses(
+                    fetched_difficulty, fetched_set, saved_difficulty, saved_set)
+                manual_allowed = apply_metadata_to_all_statuses or effective in eligible_statuses
+
+                if saved_row is not None:
+                    # Duplicate source maps are still eligible for a selected,
+                    # checksum-scoped refresh. No source row outside this loop
+                    # can be touched, even if it shares an online BeatmapID.
+                    refresh = _status_pair_patch(resolved_difficulty, resolved_set)
+                    if manual_allowed:
+                        refresh.update(_manual_metadata_patch(
+                            status, status_code, user_id,
+                            _map_timestamp(osu_path, year) if year is not None else None))
+                    # Reapply checksum-scoped values after broad online-ID
+                    # updates when they changed or would otherwise be replaced.
+                    # This keeps unchanged offline refreshes from republishing
+                    # metadata while preserving precedence over legacy API data.
+                    changed = _changed_patch(saved_row, refresh)
+                    api_patch = api_updates.get(real_map) if _safe_id(saved_row.get("Id")) == real_map else None
+                    if api_patch:
+                        protected = {"Status", "Ranked", "BeatmapSetStatus", "BeatmapSetRanked"}
+                        if manual_allowed:
+                            protected.update(("UserId", "BeatmapSetUserId"))
+                            if year is not None:
+                                protected.update(_DATE_COLUMNS)
+                        for column in protected.intersection(api_patch).intersection(refresh):
+                            changed[column] = refresh[column]
+                    if changed:
+                        status_updates[checksum] = changed
+
+                    skipped.append(ImportSkipped(str(osu_path), "already present in dataset"))
+                    continue
+
+                # Protected new rows are built from offline defaults first;
+                # manual mapper/year values are applied only after eligibility
+                # has been determined from fetched status (never requested
+                # status). A blank year deliberately preserves local mtime.
+                local_stamp = _map_timestamp(osu_path, None)
+                if local_stamp is None:
                     skipped.append(ImportSkipped(str(osu_path), "invalid file timestamp"))
                     continue
+                final_difficulty = status if manual_allowed else resolved_difficulty
+                final_set = status if manual_allowed else resolved_set
+                final_user_id = user_id if manual_allowed else -1
+                final_stamp = (_map_timestamp(osu_path, year)
+                               if manual_allowed and year is not None else local_stamp)
+                if final_stamp is None:
+                    final_stamp = local_stamp
                 if allocated is None:
                     allocated = _allocate_set(folder, usable, set_ids, folder_to_set, identities, cancel)
                 out_name, set_id = allocated
@@ -1894,10 +2175,18 @@ def import_dataset(sources, output, *, status: str = "ranked", user_id: int = -1
                     skipped.append(ImportSkipped(str(osu_path), "already present in dataset"))
                     continue
                 beatmap_id = map_ids.take(real_map)
-                row = _beatmap_row(osu_path, parsed, audio, stats, set_id=set_id,
-                                   beatmap_id=beatmap_id, status=status,
-                                   status_code=status_code, user_id=user_id, stamp=stamp,
-                                   api_metadata=remote)
+                row = _beatmap_row(
+                    osu_path, parsed, audio, stats, set_id=set_id,
+                    beatmap_id=beatmap_id, status=final_difficulty,
+                    status_code=STATUS_CODES[final_difficulty], user_id=final_user_id,
+                    stamp=final_stamp, api_metadata=remote)
+                # API enrichment may carry a status of its own. The dedicated
+                # status transport and manual gate are authoritative here.
+                row.update(_status_pair_patch(final_difficulty, final_set))
+                if manual_allowed:
+                    row.update(_manual_metadata_patch(
+                        status, status_code, user_id,
+                        final_stamp if year is not None else None))
                 _check_cancel(cancel)
                 row["BeatmapSetFolder"] = out_name
                 dest = staged_data / out_name
@@ -1918,9 +2207,11 @@ def import_dataset(sources, output, *, status: str = "ranked", user_id: int = -1
         # (or just received) metadata.parquet: with nothing imported and no
         # existing metadata (e.g. every selected checksum unmatched), committing
         # would publish a tags-only dataset the trainer cannot load.
-        if rows or (existing is not None and (api_updates or overrides or tags is not None)):
-            _commit_dataset(output, staged_data, existing, rows, cancel, api_updates,
-                            overrides, tags)
+        if rows or (existing is not None and
+                    (api_updates or overrides or status_updates or tags is not None)):
+            _commit_dataset(output, staged_data, existing, rows, cancel,
+                            updates=api_updates, overrides=overrides,
+                            status_updates=status_updates, tags_metadata=tags)
 
     total_maps = (0 if existing is None else len(existing)) + len(rows)
     total_mapsets = len(existing_sets | added_sets)

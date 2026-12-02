@@ -474,6 +474,112 @@ class TagDictionaryTests(unittest.TestCase):
         self.assertNotIn("raw", osu_api.normalize_beatmapset(BEATMAPSET_PAYLOAD))
 
 
+class StatusNormalizationTests(unittest.TestCase):
+    def test_fetch_set_retains_independent_difficulty_and_parent_statuses(self):
+        payload = {
+            **BEATMAPSET_PAYLOAD,
+            "ranked": 1,
+            "beatmaps": [
+                {**BEATMAPSET_PAYLOAD["beatmaps"][0], "status": "pending", "ranked": 0},
+                {**BEATMAPSET_PAYLOAD["beatmaps"][1], "status": "loved", "ranked": 4},
+            ],
+        }
+        client, transport = make_client(routes={
+            "/api/v2/beatmapsets/42": FakeResponse(payload),
+        })
+        result = client.fetch_beatmapset(42, tag_dictionary=TAGS_PAYLOAD, include_raw=True)
+        self.assertEqual((result["status"], result["ranked"]), ("ranked", 1))
+        self.assertEqual(
+            [(entry["status"], entry["ranked"]) for entry in result["beatmaps"]],
+            [("pending", 0), ("loved", 4)])
+        self.assertEqual(result["beatmaps"][0]["top_tag_ids"], [
+            {"tag_id": 11, "count": 9, "tag_name": "streams"},
+            {"tag_id": 12, "count": 3, "tag_name": "tech"},
+        ])
+        self.assertEqual(result["beatmaps"][1]["top_tag_ids"], [])
+        self.assertEqual(result["tags"], "neon synthwave")
+        self.assertEqual(result["raw"], payload)
+        self.assertNotIn("raw", result["beatmaps"][0])
+        self.assertEqual(len(transport.requests), 2)  # token POST + set GET
+
+    def test_fetch_lookup_retains_statuses_on_difficulty_nested_parent_and_siblings(self):
+        parent = {
+            **BEATMAPSET_PAYLOAD,
+            "status": "loved", "ranked": 4,
+            "beatmaps": [{"id": 102, "status": "qualified", "ranked": 3}],
+        }
+        payload = {**BEATMAP_PAYLOAD, "status": "pending", "ranked": 0, "beatmapset": parent}
+        client, transport = make_client(routes={
+            "/api/v2/beatmaps/lookup": FakeResponse(payload),
+        })
+        result = client.fetch_beatmap(101, tag_dictionary=TAGS_PAYLOAD, include_raw=True)
+        self.assertEqual((result["status"], result["ranked"]), ("pending", 0))
+        self.assertEqual(
+            (result["beatmapset"]["status"], result["beatmapset"]["ranked"]), ("loved", 4))
+        sibling = result["beatmapset"]["beatmaps"][0]
+        self.assertEqual((sibling["status"], sibling["ranked"]), ("qualified", 3))
+        self.assertEqual(result["top_tag_ids"], [{"tag_id": 11, "count": 9, "tag_name": "streams"}])
+        self.assertEqual(result["raw"], payload)
+        self.assertNotIn("raw", result["beatmapset"])
+        self.assertEqual(len(transport.requests), 2)  # token POST + lookup GET
+
+    def test_optional_status_fields_keep_stable_shape_for_missing_null_and_partial_values(self):
+        cases = [
+            ({}, (None, None)),
+            ({"status": None, "ranked": None}, (None, None)),
+            ({"status": "pending"}, ("pending", None)),
+            ({"ranked": 0}, (None, 0)),
+            ({"status": None, "ranked": 0}, (None, 0)),
+            ({"status": "ranked", "ranked": None}, ("ranked", None)),
+            ({"status": "future-status", "ranked": 99}, ("future-status", 99)),
+        ]
+        for fields, expected in cases:
+            with self.subTest(fields=fields):
+                payload = {"id": 42, **fields, "beatmaps": [{"id": 101, **fields}]}
+                result = osu_api.normalize_beatmapset(payload, include_raw=True)
+                lookup_payload = {"id": 101, **fields, "beatmapset": payload}
+                lookup = osu_api.normalize_beatmap(lookup_payload, include_raw=True)
+                for entry in (result, result["beatmaps"][0], lookup, lookup["beatmapset"]):
+                    self.assertEqual((entry["status"], entry["ranked"]), expected)
+                self.assertIs(result["raw"], payload)
+                self.assertIs(lookup["raw"], lookup_payload)
+                self.assertEqual(result["raw"]["beatmaps"][0], {"id": 101, **fields})
+                self.assertNotIn("raw", lookup["beatmapset"])
+
+    def test_numeric_status_codes_survive_without_string_status(self):
+        for code in (-2, -1, 0, 1, 2, 3, 4):
+            with self.subTest(code=code):
+                result = osu_api.normalize_beatmapset({
+                    "id": 42, "ranked": code, "beatmaps": [{"id": 101, "ranked": code}],
+                })
+                lookup = osu_api.normalize_beatmap({"id": 101, "ranked": code})
+                for entry in (result, result["beatmaps"][0], lookup):
+                    self.assertIsNone(entry["status"])
+                    self.assertEqual(entry["ranked"], code)
+                    self.assertIs(type(entry["ranked"]), int)
+                self.assertIsNone(lookup["beatmapset"])
+
+    def test_numeric_status_uses_existing_integer_coercion(self):
+        result = osu_api.normalize_beatmapset({
+            "id": 42, "ranked": "1", "beatmaps": [{"id": 101, "ranked": "0"}],
+        })
+        self.assertEqual(result["ranked"], 1)
+        self.assertEqual(result["beatmaps"][0]["ranked"], 0)
+
+    def test_boolean_numeric_status_is_rejected(self):
+        for value in (False, True):
+            for payload in (
+                {"id": 42, "ranked": value},
+                {"id": 42, "beatmaps": [{"id": 101, "ranked": value}]},
+            ):
+                with self.subTest(value=value, payload=payload):
+                    with self.assertRaises(osu_api.OsuApiError):
+                        osu_api.normalize_beatmapset(payload)
+            with self.subTest(value=value, lookup=True):
+                with self.assertRaises(osu_api.OsuApiError):
+                    osu_api.normalize_beatmap({"id": 101, "ranked": value})
+
+
 class NormalizationErrorTests(unittest.TestCase):
     def test_unexpected_payload_shapes_raise(self):
         cases = [

@@ -35,6 +35,45 @@ class TrainingPageTests(unittest.TestCase):
         self.page.deleteLater()
         APP.processEvents()
 
+    def test_metadata_scope_checkbox_is_launch_local_and_starts_unchecked(self):
+        checkbox = self.page.apply_metadata_to_all_statuses
+        self.assertEqual(checkbox.text(), "Apply metadata overrides to all statuses")
+        self.assertIn("Pending", checkbox.toolTip())
+        self.assertIn("current selection", checkbox.toolTip())
+        self.assertFalse(checkbox.isChecked())
+        self.assertNotIn("apply_metadata_to_all_statuses", self.page.settings())
+
+        checkbox.setChecked(True)
+        self.page.apply_settings(TRAINING_DEFAULTS)
+        self.assertTrue(checkbox.isChecked(), "Settings changes must not overwrite session-only checkbox state")
+
+        recreated = TrainingPage()
+        try:
+            self.assertFalse(recreated.apply_metadata_to_all_statuses.isChecked())
+        finally:
+            recreated.shutdown()
+            recreated.deleteLater()
+            APP.processEvents()
+
+    def test_import_request_defaults_without_picker_and_includes_scope_checkbox(self):
+        self.page.source_path.setText(str(Path(tempfile.gettempdir()) / "offline-source"))
+        self.page.dataset_path.setText(str(Path(tempfile.gettempdir()) / "offline-dataset"))
+        requests = []
+        self.page.import_requested.connect(requests.append)
+
+        self.page.apply_metadata_to_all_statuses.setChecked(False)
+        self.page._request_import()
+        self.page.apply_metadata_to_all_statuses.setChecked(True)
+        self.page._request_import()
+
+        self.assertEqual(len(requests), 2)
+        self.assertIsNone(requests[0]["status_metadata"])
+        self.assertIs(requests[0]["apply_metadata_to_all_statuses"], False)
+        self.assertIsNone(requests[1]["status_metadata"])
+        self.assertIs(requests[1]["apply_metadata_to_all_statuses"], True)
+        self.assertNotIn("selected_paths", requests[0])
+        self.assertNotIn("selected_checksums", requests[0])
+
     def test_common_controls_and_yaml_share_the_same_configuration(self):
         self.page.batch_size.setText("12")
         self.page.grad_acc.setText("3")
@@ -90,6 +129,7 @@ class TrainingPageTests(unittest.TestCase):
             "map_count": 1, "mapset_count": 1,
             "selected_paths": None, "selected_checksums": ["a" * 32],
             "metadata_overrides": {"123": {"user_tag_overrides": []}},
+            "status_metadata": {"a" * 32: {"status": "pending", "beatmapset_status": "ranked"}},
         }
         requests = []
         self.page.import_requested.connect(requests.append)
@@ -105,6 +145,12 @@ class TrainingPageTests(unittest.TestCase):
         self.assertIsNone(requests[0].get("selected_paths"))
         self.assertEqual(requests[0]["selected_checksums"], ["a" * 32])
         self.assertEqual(requests[0]["metadata_overrides"], {"123": {"user_tag_overrides": []}})
+        self.assertEqual(requests[0]["status_metadata"], {
+            "a" * 32: {"status": "pending", "beatmapset_status": "ranked"},
+        })
+        result["status_metadata"]["a" * 32]["status"] = "loved"
+        self.assertEqual(requests[0]["status_metadata"]["a" * 32]["status"], "pending")
+        self.assertIs(requests[0]["apply_metadata_to_all_statuses"], False)
 
     def test_changing_source_requires_reselecting_maps_or_explicit_whole_source_import(self):
         source = Path(tempfile.gettempdir()) / "picker-source"
