@@ -12,6 +12,7 @@ import yaml
 from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -150,7 +151,8 @@ class TrainingPage(QWidget):
     activity_changed = pyqtSignal()
     connection_tested = pyqtSignal(bool)
 
-    def __init__(self, parent=None, *, credential_store=None, client_factory=None):
+    def __init__(self, parent=None, *, credential_store=None, client_factory=None,
+                 browser_opener=None):
         super().__init__(parent)
         from desktop.training_jobs import DatasetImportJob, TrainingJob
 
@@ -166,12 +168,18 @@ class TrainingPage(QWidget):
         self._picker_dialog = None
         self._credential_store = credential_store
         self._client_factory = client_factory
+        self._browser_opener = browser_opener
         self._api_thread = None
+        self._api_action = None
+        self._signed_in = False
         self._tag_names = {}
         from desktop.training_library import CatalogCache
         self._catalog_cache = CatalogCache()
         self._build_ui()
+        self._restore_redirect_uri()
         self.apply_settings(TRAINING_DEFAULTS)
+        self._refresh_account_status()
+        self._refresh_activity()
         self.job.output.connect(self.log_view.appendPlainText)
         self.job.stage.connect(self.stage_label.setText)
         self.job.progress.connect(self._training_progress)
@@ -203,6 +211,7 @@ class TrainingPage(QWidget):
         if self._api_thread is not None:
             self._api_thread.cancel_event.set()
             self._api_thread = None
+        self._api_action = None
         dialog = self._picker_dialog
         if dialog is not None:
             dialog.shutdown()
@@ -388,7 +397,7 @@ class TrainingPage(QWidget):
         api_card_layout = QVBoxLayout(api_card)
         api_card_layout.setContentsMargins(16, 14, 16, 14)
         api_card_layout.setSpacing(8)
-        api_heading = QLabel("osu! API — community tags and statuses (optional, app-only OAuth)")
+        api_heading = QLabel("osu! API — community tags and statuses (optional OAuth)")
         api_heading.setObjectName("creditHeading")
         api_card_layout.addWidget(api_heading)
         api_form = self._form(api_card_layout)
@@ -402,6 +411,51 @@ class TrainingPage(QWidget):
         self.client_secret_edit.setPlaceholderText("OAuth client secret (stored in the OS keyring, never logged)")
         self.client_secret_edit.setAccessibleName("osu! API client secret")
         api_form.addRow("Client secret", self.client_secret_edit)
+        self.redirect_uri_edit = QLineEdit(osu_api.DEFAULT_REDIRECT_URI)
+        self.redirect_uri_edit.setAccessibleName("osu! OAuth redirect URI")
+        self.redirect_uri_edit.setToolTip(
+            "Must exactly match the Application Callback URL registered for your osu! OAuth application. "
+            "The desktop app listens on this loopback address only while browser sign-in is in progress.")
+        redirect_row = QHBoxLayout()
+        redirect_row.addWidget(self.redirect_uri_edit, 1)
+        self.copy_redirect_button = QPushButton("Copy")
+        self.copy_redirect_button.setToolTip(
+            "Copy the Redirect URI to use as the Application Callback URL in your osu! OAuth application.")
+        self.copy_redirect_button.clicked.connect(self._copy_redirect_uri)
+        redirect_row.addWidget(self.copy_redirect_button)
+        api_form.addRow("Redirect URI", redirect_row)
+        self.redirect_hint = QLabel(
+            "In your osu! OAuth application settings, Application Callback URL must exactly match this "
+            "Redirect URI (including the path). osu! shows invalid_client at sign-in when it does not "
+            "match, or when the Client ID/secret is wrong or the application was revoked.")
+        self.redirect_hint.setObjectName("hint")
+        self.redirect_hint.setWordWrap(True)
+        api_form.addRow("", self.redirect_hint)
+        login_buttons = QHBoxLayout()
+        self.login_button = QPushButton("Sign in with osu!")
+        self.login_button.setToolTip(
+            "Open osu.ppy.sh in your browser to authorize this application with your osu! account.")
+        self.login_button.clicked.connect(self._sign_in_clicked)
+        login_buttons.addWidget(self.login_button)
+        self.cancel_login_button = QPushButton("Cancel sign-in")
+        self.cancel_login_button.clicked.connect(self._cancel_sign_in_clicked)
+        self.cancel_login_button.hide()
+        login_buttons.addWidget(self.cancel_login_button)
+        self.logout_button = QPushButton("Sign out")
+        self.logout_button.clicked.connect(self._sign_out_clicked)
+        login_buttons.addWidget(self.logout_button)
+        self.open_oauth_settings_button = QPushButton("Open osu! OAuth settings")
+        self.open_oauth_settings_button.setToolTip(
+            "Open your osu! account settings in the browser to create or edit the OAuth application "
+            "and its Application Callback URL.")
+        self.open_oauth_settings_button.clicked.connect(self._open_oauth_settings)
+        login_buttons.addWidget(self.open_oauth_settings_button)
+        login_buttons.addStretch(1)
+        api_form.addRow("osu! account", login_buttons)
+        self.account_status = QLabel("Not signed in.")
+        self.account_status.setObjectName("hint")
+        self.account_status.setWordWrap(True)
+        api_form.addRow("", self.account_status)
         api_buttons = QHBoxLayout()
         self.connect_button = QPushButton("Save && test connection")
         self.connect_button.clicked.connect(self._connect_clicked)
@@ -412,8 +466,10 @@ class TrainingPage(QWidget):
         api_buttons.addStretch(1)
         api_form.addRow("", api_buttons)
         self.api_status = QLabel(
-            "Credentials are stored in your operating system's secure keyring; "
+            "Client credentials and osu! sign-in tokens are stored in your operating system's secure keyring; "
             "they are never written to settings files, labels, or logs. "
+            "Browser sign-in opens osu! in your default browser and requests public + identify access; "
+            "the Redirect URI must match your OAuth application's callback URL. "
             "Community tags and statuses fetched in the map picker are synchronized when you build or append. "
             "Community tags are saved to <dataset>/tags.json."
         )
@@ -644,6 +700,11 @@ class TrainingPage(QWidget):
         self._refresh_choose_maps_button()
         self.connect_button.setEnabled(not self._shutting_down and not api_busy)
         self.forget_button.setEnabled(not self._shutting_down and not api_busy)
+        login_busy = api_busy and self._api_action == "login"
+        self.login_button.setEnabled(not self._shutting_down and not api_busy)
+        self.cancel_login_button.setVisible(login_busy)
+        self.cancel_login_button.setEnabled(login_busy and not self._shutting_down)
+        self.logout_button.setEnabled(not self._shutting_down and not api_busy and self._signed_in)
         self.activity_changed.emit()
 
     def _refresh_choose_maps_button(self):
@@ -855,12 +916,20 @@ class TrainingPage(QWidget):
 
         store = self._credential_store
         factory = self._client_factory or self._default_client_factory
+        try:
+            redirect_uri = osu_api.validate_redirect_uri(
+                self.redirect_uri_edit.text().strip() or osu_api.DEFAULT_REDIRECT_URI)
+        except ValueError:
+            redirect_uri = None
 
         def operation(_cancel):
             osu_api.store_credentials(client_id, secret, store=store)
+            if redirect_uri:
+                osu_api.store_redirect_uri(redirect_uri, store=store)
             return factory().fetch_tags()
 
         self._api_thread = WorkerThread(operation)
+        self._api_action = "connect"
         self.api_status.setText("Storing credentials in the OS keyring and testing the osu! API connection…")
         self._refresh_activity()
         run_off_thread(self._api_thread, self._on_connect_finished)
@@ -870,6 +939,7 @@ class TrainingPage(QWidget):
         if thread is None:
             return
         self._api_thread = None
+        self._api_action = None
         if not self._shutting_down:
             if thread.was_cancelled:
                 self.api_status.setText("Connection test cancelled.")
@@ -891,6 +961,175 @@ class TrainingPage(QWidget):
                     self.connection_tested.emit(True)
         self._refresh_activity()
 
+    def _refresh_account_status(self):
+        self._signed_in = False
+        try:
+            session = osu_api.load_user_session(store=self._credential_store)
+        except osu_api.OsuApiError as exc:
+            self.account_status.setText(f"osu! sign-in status unavailable: {exc}")
+            return
+        if session is None:
+            self.account_status.setText(
+                "Not signed in. Sign in with osu! to authorize this app through your browser; "
+                "app-only credentials remain usable for public data.")
+            return
+        self._signed_in = True
+        user = session.get("user") if isinstance(session, dict) else None
+        username = user.get("username") if isinstance(user, dict) else None
+        user_id = user.get("id") if isinstance(user, dict) else None
+        if isinstance(username, str) and username:
+            suffix = f" (user #{user_id})" if user_id is not None else ""
+            self.account_status.setText(f"Signed in as {username}{suffix}.")
+        else:
+            self.account_status.setText("Signed in with osu!.")
+
+    def _restore_redirect_uri(self):
+        try:
+            stored = osu_api.load_redirect_uri(store=self._credential_store)
+        except osu_api.OsuApiError:
+            stored = None
+        if stored:
+            self.redirect_uri_edit.setText(stored)
+
+    def _copy_redirect_uri(self):
+        text = self.redirect_uri_edit.text().strip() or osu_api.DEFAULT_REDIRECT_URI
+        QApplication.clipboard().setText(text)
+        self.api_status.setText(
+            "Redirect URI copied to the clipboard. Use it as the Application Callback URL "
+            "in your osu! OAuth application.")
+
+    def _open_oauth_settings(self):
+        if not QDesktopServices.openUrl(QUrl("https://osu.ppy.sh/home/account/edit#new-oauth-application")):
+            self.api_status.setText("Could not open your web browser for the osu! OAuth settings page.")
+
+    def _sign_in_clicked(self):
+        if self._api_thread is not None or self._shutting_down:
+            return
+        client_id = self.client_id_edit.text().strip()
+        secret = self.client_secret_edit.text()
+        stored = None
+        if (not client_id and not secret.strip()) or (client_id and not secret.strip()):
+            try:
+                stored = osu_api.load_credentials(store=self._credential_store)
+            except osu_api.OsuApiError as exc:
+                self.api_status.setText(f"Could not read stored osu! API credentials: {exc}")
+                return
+        if not client_id and not secret.strip():
+            if stored:
+                client_id, secret = stored["client_id"], stored["client_secret"]
+        elif client_id and not secret.strip() and stored and stored.get("client_id") == client_id:
+            secret = stored["client_secret"]
+        if not client_id.isdigit() or int(client_id) <= 0:
+            self.api_status.setText(
+                "Enter the numeric osu! OAuth client ID from your account's OAuth settings.")
+            return
+        if not secret.strip():
+            self.api_status.setText(
+                "Enter the osu! OAuth client secret; it is stored only in the OS keyring.")
+            return
+        redirect_uri = self.redirect_uri_edit.text().strip() or osu_api.DEFAULT_REDIRECT_URI
+        try:
+            redirect_uri = osu_api.validate_redirect_uri(redirect_uri)
+        except ValueError as exc:
+            self.api_status.setText(f"Invalid osu! OAuth redirect URI: {exc}")
+            return
+        from desktop.dataset_picker import OperationCancelled, WorkerThread, run_off_thread
+
+        store = self._credential_store
+        factory = self._client_factory or self._default_client_factory
+        opener = self._browser_opener
+        thread_state = {}
+
+        def operation(cancel):
+            osu_api.store_credentials(client_id, secret, store=store)
+            osu_api.store_redirect_uri(redirect_uri, store=store)
+            client = factory()
+            kwargs = {"redirect_uri": redirect_uri, "cancel_event": thread_state["cancel_event"]}
+            if opener is not None:
+                kwargs["open_browser"] = opener
+            try:
+                profile = client.login_with_browser(**kwargs)
+            except osu_api.OsuAuthError:
+                if cancel():
+                    raise OperationCancelled() from None
+                raise
+            result = {"profile": profile, "tags": None, "tags_error": None}
+            try:
+                result["tags"] = client.fetch_tags()
+            except osu_api.OsuApiError as exc:
+                result["tags_error"] = str(exc)
+            return result
+
+        self._api_thread = WorkerThread(operation)
+        thread_state["cancel_event"] = self._api_thread.cancel_event
+        self._api_action = "login"
+        self.api_status.setText(
+            "Waiting for you to sign in at osu.ppy.sh in your browser… "
+            "If osu! shows invalid_client, the OAuth application's Application Callback URL must "
+            "exactly match the Redirect URI above (use Copy / Open osu! OAuth settings). "
+            "Complete the login there, then return to this window. "
+            "Use Cancel sign-in to stop waiting.")
+        self._refresh_activity()
+        run_off_thread(self._api_thread, self._on_sign_in_finished)
+
+    def _cancel_sign_in_clicked(self):
+        if self._api_thread is None or self._api_action != "login":
+            return
+        self._api_thread.cancel_event.set()
+        self.api_status.setText("Cancelling osu! sign-in…")
+
+    def _on_sign_in_finished(self):
+        thread = self._api_thread
+        if thread is None:
+            return
+        self._api_thread = None
+        self._api_action = None
+        if not self._shutting_down:
+            if thread.was_cancelled:
+                self.api_status.setText("osu! sign-in cancelled.")
+                self.connection_tested.emit(False)
+            elif thread.error is not None:
+                self.api_status.setText(f"osu! sign-in failed: {thread.error}")
+                self.connection_tested.emit(False)
+            else:
+                result = thread.result if isinstance(thread.result, dict) else {}
+                profile = result.get("profile") if isinstance(result.get("profile"), dict) else {}
+                tags = result.get("tags")
+                if isinstance(tags, dict):
+                    try:
+                        self._tag_names = osu_api.tag_dictionary_from_tags(tags)
+                    except osu_api.OsuApiError:
+                        pass
+                self.client_secret_edit.clear()
+                self._refresh_account_status()
+                username = profile.get("username")
+                who = username if isinstance(username, str) and username else "your osu! account"
+                if result.get("tags_error"):
+                    self.api_status.setText(
+                        f"Signed in as {who}. Community tags could not be fetched yet: "
+                        f"{result['tags_error']}")
+                else:
+                    self.api_status.setText(
+                        f"Signed in as {who}. User tokens are stored in the OS keyring; "
+                        "osu! API requests now use your osu! login.")
+                self.connection_tested.emit(True)
+        self._refresh_activity()
+
+    def _sign_out_clicked(self):
+        if self._api_thread is not None:
+            self.api_status.setText("Wait for the running API request to finish before signing out.")
+            return
+        try:
+            osu_api.clear_user_session(store=self._credential_store)
+        except osu_api.OsuApiError as exc:
+            self.api_status.setText(f"Could not sign out: {exc}")
+            return
+        self._refresh_account_status()
+        self.api_status.setText(
+            "Signed out. Stored osu! login tokens were removed from the OS keyring; "
+            "saved app-only credentials remain available.")
+        self._refresh_activity()
+
     def _forget_clicked(self):
         if self._api_thread is not None:
             self.api_status.setText("Wait for the running API request to finish before forgetting credentials.")
@@ -902,8 +1141,12 @@ class TrainingPage(QWidget):
             return
         self.client_id_edit.clear()
         self.client_secret_edit.clear()
+        self.redirect_uri_edit.setText(osu_api.DEFAULT_REDIRECT_URI)
         self._tag_names = {}
-        self.api_status.setText("Stored osu! API credentials were removed from the OS keyring.")
+        self._refresh_account_status()
+        self.api_status.setText(
+            "Stored osu! API credentials and sign-in tokens were removed from the OS keyring.")
+        self._refresh_activity()
 
     def _open_dataset_picker(self):
         if self.running or self._inference_busy:

@@ -1116,7 +1116,8 @@ class DatasetPickerDialog(QDialog):
                 if thread.error_is_auth:
                     _set_single_line_status(
                         self.message_label,
-                        f"Configure osu! API OAuth credentials on the Training → Dataset tab ({thread.error})",
+                        "Sign in with osu! or configure osu! API OAuth credentials on the "
+                        f"Training → Dataset tab ({thread.error})",
                     )
                 else:
                     _set_single_line_status(self.message_label, f"Community tag/status fetch failed: {thread.error}")

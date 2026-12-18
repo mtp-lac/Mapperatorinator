@@ -90,7 +90,7 @@ You can import more maps into the same output folder later. Imports append to th
 
 ### Optional: community tags
 
-You can complete the first training check without fetching community tags. If you want tag conditioning, configure your osu! OAuth client ID and secret in the **osu! API** card, then use **Fetch community tags for selected maps** in the Song Browser. This is an explicit network action.
+You can complete the first training check without fetching community tags. If you want tag conditioning, configure your osu! OAuth client ID and secret in the **osu! API** card. For direct login, register `http://127.0.0.1:53134/callback` (or the card's **Redirect URI**, using **Copy**) as your OAuth application's **Application Callback URL**, click **Sign in with osu!**, and approve the request in your browser; app-only **Save && test connection** also works for public community tags. If osu! shows `invalid_client`, the callback URL in your OAuth application does not exactly match the card's Redirect URI. Then use **Fetch community tags for selected maps** in the Song Browser. This is an explicit network action.
 
 Review tags per difficulty before importing. These community tags are separate from mapper-authored song tags. Local overrides affect your dataset and do not change tags on osu!. Keep `tags.json` alongside `metadata.parquet`; the training configuration uses it to resolve tag names.
 
