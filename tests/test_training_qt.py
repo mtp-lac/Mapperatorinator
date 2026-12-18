@@ -35,6 +35,45 @@ class TrainingPageTests(unittest.TestCase):
         self.page.deleteLater()
         APP.processEvents()
 
+    def test_metadata_scope_checkbox_is_launch_local_and_starts_unchecked(self):
+        checkbox = self.page.apply_metadata_to_all_statuses
+        self.assertEqual(checkbox.text(), "Apply metadata overrides to all statuses")
+        self.assertIn("Pending", checkbox.toolTip())
+        self.assertIn("current selection", checkbox.toolTip())
+        self.assertFalse(checkbox.isChecked())
+        self.assertNotIn("apply_metadata_to_all_statuses", self.page.settings())
+
+        checkbox.setChecked(True)
+        self.page.apply_settings(TRAINING_DEFAULTS)
+        self.assertTrue(checkbox.isChecked(), "Settings changes must not overwrite session-only checkbox state")
+
+        recreated = TrainingPage()
+        try:
+            self.assertFalse(recreated.apply_metadata_to_all_statuses.isChecked())
+        finally:
+            recreated.shutdown()
+            recreated.deleteLater()
+            APP.processEvents()
+
+    def test_import_request_defaults_without_picker_and_includes_scope_checkbox(self):
+        self.page.source_path.setText(str(Path(tempfile.gettempdir()) / "offline-source"))
+        self.page.dataset_path.setText(str(Path(tempfile.gettempdir()) / "offline-dataset"))
+        requests = []
+        self.page.import_requested.connect(requests.append)
+
+        self.page.apply_metadata_to_all_statuses.setChecked(False)
+        self.page._request_import()
+        self.page.apply_metadata_to_all_statuses.setChecked(True)
+        self.page._request_import()
+
+        self.assertEqual(len(requests), 2)
+        self.assertIsNone(requests[0]["status_metadata"])
+        self.assertIs(requests[0]["apply_metadata_to_all_statuses"], False)
+        self.assertIsNone(requests[1]["status_metadata"])
+        self.assertIs(requests[1]["apply_metadata_to_all_statuses"], True)
+        self.assertNotIn("selected_paths", requests[0])
+        self.assertNotIn("selected_checksums", requests[0])
+
     def test_common_controls_and_yaml_share_the_same_configuration(self):
         self.page.batch_size.setText("12")
         self.page.grad_acc.setText("3")
@@ -90,9 +129,12 @@ class TrainingPageTests(unittest.TestCase):
             "map_count": 1, "mapset_count": 1,
             "selected_paths": None, "selected_checksums": ["a" * 32],
             "metadata_overrides": {"123": {"user_tag_overrides": []}},
+            "status_metadata": {"a" * 32: {"status": "pending", "beatmapset_status": "ranked"}},
         }
         requests = []
         self.page.import_requested.connect(requests.append)
+        self.page.source_type.setCurrentIndex(self.page.source_type.findData("lazer"))
+        self.page.source_path.setText(result["source_path"])
         self.page.dataset_path.setText(str(Path(tempfile.gettempdir()) / "dataset"))
         with patch("desktop.dataset_picker.DatasetPickerDialog") as dialog_type:
             dialog_type.return_value.exec.return_value = 1
@@ -103,6 +145,12 @@ class TrainingPageTests(unittest.TestCase):
         self.assertIsNone(requests[0].get("selected_paths"))
         self.assertEqual(requests[0]["selected_checksums"], ["a" * 32])
         self.assertEqual(requests[0]["metadata_overrides"], {"123": {"user_tag_overrides": []}})
+        self.assertEqual(requests[0]["status_metadata"], {
+            "a" * 32: {"status": "pending", "beatmapset_status": "ranked"},
+        })
+        result["status_metadata"]["a" * 32]["status"] = "loved"
+        self.assertEqual(requests[0]["status_metadata"]["a" * 32]["status"], "pending")
+        self.assertIs(requests[0]["apply_metadata_to_all_statuses"], False)
 
     def test_changing_source_requires_reselecting_maps_or_explicit_whole_source_import(self):
         source = Path(tempfile.gettempdir()) / "picker-source"
@@ -116,6 +164,8 @@ class TrainingPageTests(unittest.TestCase):
         self.page.dataset_path.setText(str(source.parent / "dataset"))
         for change in ("path", "type"):
             with self.subTest(change=change):
+                self.page.source_type.setCurrentIndex(self.page.source_type.findData("stable"))
+                self.page.source_path.setText(str(source))
                 with patch("desktop.dataset_picker.DatasetPickerDialog") as dialog_type:
                     dialog_type.return_value.exec.return_value = 1
                     dialog_type.return_value.picker_result.return_value = result
@@ -146,6 +196,8 @@ class TrainingPageTests(unittest.TestCase):
         self.page.config_editor.setPlainText(
             "# Custom training notes\nenable_lora: true\ndata:\n  add_descriptors: false\n"
             "custom: 'preserve this value' # keep this note\n")
+        self.page.source_type.setCurrentIndex(self.page.source_type.findData("map_folder"))
+        self.page.source_path.setText(str(source))
         self.page.dataset_path.setText(str(source.parent / "dataset"))
         requests = []
         self.page.import_requested.connect(requests.append)
@@ -174,6 +226,8 @@ class TrainingPageTests(unittest.TestCase):
             "metadata_overrides": overrides, "tags_metadata": None,
         }
         with tempfile.TemporaryDirectory() as tmp:
+            self.page.source_type.setCurrentIndex(self.page.source_type.findData("map_folder"))
+            self.page.source_path.setText(str(source))
             self.page.dataset_path.setText(str(Path(tmp) / "fresh-dataset"))
             requests = []
             self.page.import_requested.connect(requests.append)
@@ -189,6 +243,22 @@ class TrainingPageTests(unittest.TestCase):
             self.assertEqual(len(requests), 1)
             self.assertIsInstance(requests[0].get("tags_metadata"), dict)
             self.assertTrue(requests[0]["tags_metadata"].get("tags"))
+
+    def test_choose_maps_requires_non_osz_source_and_path(self):
+        self.page.source_type.setCurrentIndex(self.page.source_type.findData("osz"))
+        self.assertFalse(self.page.choose_maps_button.isEnabled())
+        with patch("desktop.dataset_picker.DatasetPickerDialog") as dialog_type:
+            self.page._open_dataset_picker()
+        dialog_type.assert_not_called()
+        self.assertIn("Map picking is available", self.page.validation_label.text())
+
+        self.page.source_type.setCurrentIndex(self.page.source_type.findData("lazer"))
+        self.assertTrue(self.page.choose_maps_button.isEnabled())
+        self.page.source_path.setText("")
+        with patch("desktop.dataset_picker.DatasetPickerDialog") as dialog_type:
+            self.page.choose_maps_button.click()
+        dialog_type.assert_not_called()
+        self.assertIn("source path", self.page.validation_label.text().lower())
 
     def test_failed_stop_request_shows_error_and_allows_retry(self):
         self.page.job._running = True

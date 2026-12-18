@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 
 from PyQt6.QtCore import Qt, QProcess, QSettings, QTimer, QUrl
-from PyQt6.QtGui import QAction, QDesktopServices, QFont, QIcon, QKeySequence
+from PyQt6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPalette
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox,
     QFileDialog, QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit,
@@ -70,6 +70,42 @@ QFrame#creditFooter { background: #1b1e26; border-top: 1px solid #303540; }
 QFrame#creditCard { background: #202124; border: 1px solid #34373e; border-radius: 6px; }
 QLabel#creditHeading { font-size: 15px; font-weight: 700; color: #f3a6c8; padding-bottom: 2px; }
 QLabel#creditEntry { color: #e7e9ef; line-height: 1.4; }
+QFrame#pickerHeader { background: #1b1e26; border-bottom: 1px solid #303540; }
+QFrame#pickerFooter { background: #1b1e26; border-top: 1px solid #303540; }
+QFrame#pickerCard { background: #1b1e26; border: 1px solid #303540; border-radius: 6px; }
+QGroupBox {
+    background: #1b1e26; border: 1px solid #303540; border-radius: 6px;
+    margin-top: 12px; padding: 14px 12px 12px 12px; font-weight: 600;
+}
+QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 5px; color: #f3a6c8; }
+QTreeView, QTableView, QListView {
+    background: #1b1e26; alternate-background-color: #1f232d; color: #e7e9ef;
+    border: 1px solid #303540; border-radius: 6px; outline: none;
+    selection-background-color: #353043; selection-color: #ffc1df;
+}
+QTreeView::item { padding: 5px 6px; border: none; }
+QTreeView::item:hover { background: #262b37; }
+QTreeView::item:selected { background: #353043; color: #ffc1df; }
+QTreeView::item:selected:hover { background: #413952; color: #ffc1df; }
+QHeaderView { background: #20242d; border: none; }
+QHeaderView::section {
+    background: #20242d; color: #b8c0d4; font-weight: 600; padding: 7px 8px;
+    border: none; border-bottom: 1px solid #303540; border-right: 1px solid #2b303c;
+}
+QHeaderView::section:last { border-right: none; }
+QHeaderView::section:hover { background: #282d39; color: #e7e9ef; }
+QScrollBar:vertical { background: #171a21; width: 11px; margin: 0; border-radius: 5px; }
+QScrollBar::handle:vertical { background: #363d4d; min-height: 28px; border-radius: 5px; margin: 2px; }
+QScrollBar::handle:vertical:hover { background: #4d566b; }
+QScrollBar::handle:vertical:pressed { background: #6c5a74; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+QScrollBar:horizontal { background: #171a21; height: 11px; margin: 0; border-radius: 5px; }
+QScrollBar::handle:horizontal { background: #363d4d; min-width: 28px; border-radius: 5px; margin: 2px; }
+QScrollBar::handle:horizontal:hover { background: #4d566b; }
+QScrollBar::handle:horizontal:pressed { background: #6c5a74; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0px; }
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; }
 QProgressBar { border: 1px solid #3b4251; background: #242831; border-radius: 4px; min-height: 12px; text-align: center; }
 QProgressBar::chunk { background: #cc87b1; border-radius: 3px; }
 QSplitter::handle { background: #303540; width: 1px; }
@@ -78,6 +114,57 @@ QMenu::item:selected { background: #59415b; }
 QToolTip { background: #303540; color: #ffffff; border: 1px solid #70798c; padding: 5px; }
 QStatusBar { color: #9ba3b6; }
 """
+
+
+def dark_palette() -> QPalette:
+    """Return an explicit dark palette so Fusion ignores Windows Light mode."""
+    palette = QPalette()
+    roles = (
+        (QPalette.ColorRole.Window, "#15171d"),
+        (QPalette.ColorRole.WindowText, "#e7e9ef"),
+        (QPalette.ColorRole.Base, "#1b1e26"),
+        (QPalette.ColorRole.AlternateBase, "#1f232d"),
+        (QPalette.ColorRole.ToolTipBase, "#303540"),
+        (QPalette.ColorRole.ToolTipText, "#ffffff"),
+        (QPalette.ColorRole.PlaceholderText, "#788094"),
+        (QPalette.ColorRole.Text, "#e7e9ef"),
+        (QPalette.ColorRole.Button, "#2b303c"),
+        (QPalette.ColorRole.ButtonText, "#e7e9ef"),
+        (QPalette.ColorRole.BrightText, "#ff9aab"),
+        (QPalette.ColorRole.Link, "#f3a6c8"),
+        (QPalette.ColorRole.Highlight, "#353043"),
+        (QPalette.ColorRole.HighlightedText, "#ffc1df"),
+        (QPalette.ColorRole.Light, "#3c4251"),
+        (QPalette.ColorRole.Midlight, "#323846"),
+        (QPalette.ColorRole.Mid, "#3b4251"),
+        (QPalette.ColorRole.Dark, "#12141a"),
+        (QPalette.ColorRole.Shadow, "#0d0f14"),
+    )
+    for role, color in roles:
+        palette.setColor(role, QColor(color))
+    disabled_roles = (
+        (QPalette.ColorRole.WindowText, "#71798a"),
+        (QPalette.ColorRole.Text, "#71798a"),
+        (QPalette.ColorRole.ButtonText, "#71798a"),
+        (QPalette.ColorRole.PlaceholderText, "#71798a"),
+        (QPalette.ColorRole.Base, "#171a21"),
+        (QPalette.ColorRole.Button, "#242831"),
+        (QPalette.ColorRole.Highlight, "#2a2833"),
+        (QPalette.ColorRole.HighlightedText, "#8b8091"),
+    )
+    for role, color in disabled_roles:
+        palette.setColor(QPalette.ColorGroup.Disabled, role, QColor(color))
+    return palette
+
+
+def apply_desktop_theme(app: QApplication) -> None:
+    """Apply Fusion style, dark palette, QSS stylesheet, and app icon."""
+    app.setStyle("Fusion")
+    app.setPalette(dark_palette())
+    app.setStyleSheet(STYLE)
+    icon_path = ROOT / "static" / "icon.png"
+    if icon_path.is_file():
+        app.setWindowIcon(QIcon(str(icon_path)))
 
 
 class PathEdit(QWidget):
@@ -548,7 +635,7 @@ class MainWindow(QMainWindow):
         compute_actions = QWidget()
         compute_actions_layout = QHBoxLayout(compute_actions)
         compute_actions_layout.setContentsMargins(0, 0, 0, 0)
-        self.detect_compute_button = QPushButton("Detect optimal device & BF16")
+        self.detect_compute_button = QPushButton("Detect optimal device && BF16")
         self.detect_compute_button.clicked.connect(lambda: self.detect_optimal_compute(refresh=True))
         compute_actions_layout.addWidget(self.detect_compute_button)
         compute_actions_layout.addStretch()
@@ -1073,8 +1160,7 @@ def run():
     app = QApplication.instance() or QApplication([])
     app.setApplicationName("Mapperatorinator Desktop")
     app.setOrganizationName("Mapperatorinator")
-    app.setStyle("Fusion")
-    app.setStyleSheet(STYLE)
+    apply_desktop_theme(app)
     window = MainWindow()
     app.aboutToQuit.connect(window.shutdown)
     window.show()

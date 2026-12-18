@@ -1,5 +1,6 @@
 """Focused tests for the offline MMRS dataset import module."""
 
+import datetime as dt
 import hashlib
 import io
 import json
@@ -1064,6 +1065,241 @@ class ArchiveRegressionTests(ImportFixtureCase):
                         {"max_uncompressed_bytes": "10"}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 td.ArchiveLimits(**options)
+
+
+class StatusMetadataRegressionTests(ImportFixtureCase):
+    """Focused round-trip coverage for fetched statuses and protected fields."""
+
+    def setUp(self):
+        super().setUp()
+        self.folder = self.write_mapset(
+            self.sources / "101 Status Song", set_id=101, first_map_id=1001)
+        self.osu = self.folder / "Song - Insane.osu"
+        self.checksum = hashlib.md5(self.osu.read_bytes()).hexdigest()
+
+    def read_row(self):
+        return self.read_metadata().iloc[0]
+
+    def test_status_transport_validation_is_strict_but_pending_zero_is_valid(self):
+        invalid = (
+            [],
+            "status metadata",
+            {1: {}},
+            {"z" * 32: {}},
+            {self.checksum: None},
+            {self.checksum: {"status": 1}},
+            {self.checksum: {"ranked": True}},
+            {self.checksum: {"beatmapset_ranked": False}},
+            {self.checksum: {"ranked": 1.5}},
+            {self.checksum: {"unsupported": "pending"}},
+            {"a" * 32: {}, "A" * 32: {}},
+        )
+        for payload in invalid:
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                td.import_dataset(self.folder, self.output, status_metadata=payload)
+            self.assertFalse((self.output / "metadata.parquet").exists())
+
+        summary = td.import_dataset(
+            self.folder, self.output, status="pending",
+            status_metadata={self.checksum: {
+                "status": "pending", "ranked": 0,
+                "beatmapset_status": "pending", "beatmapset_ranked": 0,
+            }})
+        self.assertEqual(summary.maps_added, 1)
+        row = self.read_row()
+        self.assertEqual((row["Status"], row["Ranked"]), ("pending", 0))
+        self.assertEqual((row["BeatmapSetStatus"], row["BeatmapSetRanked"]),
+                         ("pending", 0))
+
+    def test_fetched_difficulty_precedes_parent_for_gate_and_pair_sync(self):
+        td.import_dataset(
+            self.folder, self.output, status="loved", user_id=77, year=2020,
+            status_metadata={self.checksum: {
+                "status": "ranked", "ranked": 1,
+                "beatmapset_status": "pending", "beatmapset_ranked": 0,
+            }})
+        row = self.read_row()
+        # The fetched difficulty is the effective status, so a known Ranked
+        # map remains protected even though its parent is Pending. Both pairs
+        # retain their independent fetched values.
+        self.assertEqual((row["Status"], row["Ranked"]), ("ranked", 1))
+        self.assertEqual((row["BeatmapSetStatus"], row["BeatmapSetRanked"]),
+                         ("pending", 0))
+        self.assertEqual((row["UserId"], row["BeatmapSetUserId"]), (-1, -1))
+
+    def test_saved_and_fetched_status_precedence_preserves_known_string_and_pending_zero(self):
+        # Seed a known saved status so an unknown successful fetch has a real
+        # fallback to exercise, rather than immediately using Graveyard.
+        td.import_dataset(self.folder, self.output, status="loved", user_id=55, year=2012)
+        saved = self.read_row()
+        saved_dates = {column: saved[column] for column in (
+            "BeatmapSetLastUpdated", "RankedDate", "SubmittedDate", "LastUpdated")}
+
+        td.import_dataset(
+            self.folder, self.output, status="pending", user_id=77, year=2020,
+            status_metadata={self.checksum: {
+                "status": "not-a-canonical-status", "ranked": None,
+                "beatmapset_status": None, "beatmapset_ranked": None,
+            }})
+        row = self.read_row()
+        # Unknown fetched values fall back to saved difficulty before saved set;
+        # the saved Loved status is protected from the requested Pending override.
+        self.assertEqual((row["Status"], row["Ranked"]), ("loved", 4))
+        self.assertEqual((row["UserId"], row["BeatmapSetUserId"]), (55, 55))
+        for column, value in saved_dates.items():
+            self.assertEqual(row[column], value)
+
+        td.import_dataset(
+            self.folder, self.output, status="pending", user_id=77, year=2020,
+            status_metadata={self.checksum: {
+                "status": "ranked", "ranked": 0,
+            }})
+        row = self.read_row()
+        # A known string wins over the contradictory numeric code 0.
+        self.assertEqual((row["Status"], row["Ranked"]), ("ranked", 1))
+        self.assertEqual((row["UserId"], row["BeatmapSetUserId"]), (55, 55))
+        for column, value in saved_dates.items():
+            self.assertEqual(row[column], value)
+
+        td.import_dataset(
+            self.folder, self.output, status="pending", user_id=77, year=2020,
+            status_metadata={self.checksum: {
+                "status": None, "ranked": 0,
+                "beatmapset_status": None, "beatmapset_ranked": 0,
+            }})
+        row = self.read_row()
+        # With no recognized string, numeric Pending 0 is valid and makes the
+        # row eligible for the requested manual values.
+        self.assertEqual((row["Status"], row["Ranked"]), ("pending", 0))
+        self.assertEqual((row["BeatmapSetStatus"], row["BeatmapSetRanked"]),
+                         ("pending", 0))
+        self.assertEqual((row["UserId"], row["BeatmapSetUserId"]), (77, 77))
+        self.assertEqual(row["LastUpdated"].year, 2020)
+
+    def test_status_only_existing_refresh_commits_zero_additions(self):
+        td.import_dataset(self.folder, self.output)
+        summary = td.import_dataset(
+            self.folder, self.output, status="ranked",
+            selected_checksums=[self.checksum],
+            status_metadata={self.checksum: {
+                "status": "loved", "beatmapset_status": "loved",
+            }})
+        self.assertEqual((summary.maps_added, summary.mapsets_added), (0, 0))
+        metadata = self.read_metadata()
+        self.assertEqual(len(metadata), 1)
+        self.assertEqual(str(metadata["Id"].dtype), "int64")
+        row = metadata.iloc[0]
+        self.assertEqual((row["Status"], row["Ranked"]), ("loved", 4))
+        self.assertEqual((row["BeatmapSetStatus"], row["BeatmapSetRanked"]),
+                         ("loved", 4))
+
+    def test_blank_year_preserves_existing_dates_and_leap_day_override_is_safe(self):
+        leap_timestamp = dt.datetime(2020, 2, 29, 12, 34, 56).timestamp()
+        os.utime(self.osu, (leap_timestamp, leap_timestamp))
+        td.import_dataset(self.folder, self.output, status="pending", user_id=12, year=2021)
+        before = self.read_row()
+        self.assertEqual((before["LastUpdated"].year, before["LastUpdated"].month,
+                          before["LastUpdated"].day), (2021, 2, 28))
+        dates = {column: before[column] for column in (
+            "BeatmapSetLastUpdated", "RankedDate", "SubmittedDate", "LastUpdated")}
+
+        # The fetched Loved status protects the row, so a blank Year must not
+        # reset any existing timestamp while the status refresh is persisted.
+        td.import_dataset(
+            self.folder, self.output, status="ranked", user_id=99, year=None,
+            status_metadata={self.checksum: {"status": "loved"}})
+        after = self.read_row()
+        self.assertEqual(after["Status"], "loved")
+        for column, value in dates.items():
+            self.assertEqual(after[column], value)
+
+    def test_status_refresh_cancellation_leaves_existing_dataset_unchanged(self):
+        td.import_dataset(self.folder, self.output)
+        before = self.snapshot(self.output)
+        announced = {"value": False}
+
+        def progress(event):
+            if event.stage == "importing":
+                announced["value"] = True
+
+        with self.assertRaises(td.ImportCancelled):
+            td.import_dataset(
+                self.folder, self.output,
+                status_metadata={self.checksum: {"status": "loved"}},
+                cancel=lambda: announced["value"], progress=progress)
+        self.assertEqual(self.snapshot(self.output), before)
+        self.assertEqual(self.read_row()["Status"], "ranked")
+
+    def test_status_refresh_publication_failure_rolls_back_metadata(self):
+        td.import_dataset(self.folder, self.output)
+        before = self.snapshot(self.output)
+        with patch.object(td, "_write_metadata", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                td.import_dataset(
+                    self.folder, self.output,
+                    status_metadata={self.checksum: {"status": "loved"}})
+        self.assertEqual(self.snapshot(self.output), before)
+        self.assertEqual(self.read_row()["Status"], "ranked")
+
+    def test_within_run_duplicate_checksum_adds_only_one_row(self):
+        second = self.write_mapset(
+            self.sources / "202 Duplicate Song", set_id=202, first_map_id=2020)
+        second_osu = second / "Song - Insane.osu"
+        second_osu.write_bytes(self.osu.read_bytes())
+        summary = td.import_dataset(
+            [self.folder, second], self.output,
+            selected_checksums=[self.checksum])
+        self.assertEqual((summary.maps_added, summary.mapsets_added), (1, 1))
+        self.assertEqual(len(self.read_metadata()), 1)
+        self.assertTrue(any("already present" in skip.reason for skip in summary.skipped))
+
+    def test_legacy_api_status_protects_new_row_manual_fields(self):
+        source_timestamp = dt.datetime(2020, 6, 1, 10, 11, 12).timestamp()
+        os.utime(self.osu, (source_timestamp, source_timestamp))
+        map_id = 1001
+        api = {map_id: {
+            "beatmap": {"id": map_id, "status": "ranked"},
+            "beatmapset": {"status": "ranked"},
+        }}
+        td.import_dataset(
+            self.folder, self.output, status="pending", user_id=77, year=2012,
+            api_metadata=api)
+        row = self.read_row()
+        self.assertEqual((row["Status"], row["Ranked"]), ("ranked", 1))
+        self.assertEqual((row["BeatmapSetStatus"], row["BeatmapSetRanked"]),
+                         ("ranked", 1))
+        self.assertEqual((row["UserId"], row["BeatmapSetUserId"]), (-1, -1))
+        self.assertEqual(row["LastUpdated"].year, 2020)
+
+    def test_legacy_api_pending_allows_manual_precedence_on_existing_row(self):
+        td.import_dataset(self.folder, self.output, status="ranked", user_id=77, year=2012)
+        saved = self.read_row()
+        saved_dates = {column: saved[column] for column in (
+            "BeatmapSetLastUpdated", "RankedDate", "SubmittedDate", "LastUpdated")}
+        map_id = 1001
+        api = {map_id: {
+            "beatmap": {
+                "id": map_id, "status": "pending", "user_id": 999,
+                "last_updated": "2000-01-01T00:00:00Z",
+            },
+            "beatmapset": {
+                "status": "ranked", "user_id": 888,
+                "last_updated": "2000-01-01T00:00:00Z",
+            },
+        }}
+        summary = td.import_dataset(
+            self.folder, self.output, status="ranked", user_id=77, year=2012,
+            api_metadata=api)
+        self.assertEqual(summary.maps_added, 0)
+        row = self.read_row()
+        # Difficulty Pending makes the row eligible; manual values then win
+        # over the legacy API payload, even though they match saved values.
+        self.assertEqual((row["Status"], row["Ranked"]), ("ranked", 1))
+        self.assertEqual((row["BeatmapSetStatus"], row["BeatmapSetRanked"]),
+                         ("ranked", 1))
+        self.assertEqual((row["UserId"], row["BeatmapSetUserId"]), (77, 77))
+        for column, value in saved_dates.items():
+            self.assertEqual(row[column], value)
 
 
 class PreparedMetadataTests(ImportFixtureCase):

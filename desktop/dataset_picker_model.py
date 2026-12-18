@@ -15,6 +15,7 @@ import re
 from types import MappingProxyType
 
 from PyQt6.QtCore import QAbstractItemModel, QModelIndex, QSortFilterProxyModel, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QFont
 
 from desktop import training_library
 
@@ -127,12 +128,13 @@ def prepare_picker_data(maps, *, cancel=None) -> PreparedPickerData:
 
 @dataclass
 class PickerState:
-    """Dialog-owned selection/tag state; keys remain independent of view indexes."""
+    """Dialog-owned selection/metadata state, independent of view indexes."""
 
     checked_keys: set[str] = field(default_factory=set)
     overrides: dict = field(default_factory=dict)
     votes: dict = field(default_factory=dict)
     tag_names: dict[int, str] = field(default_factory=dict)
+    statuses: dict = field(default_factory=dict)
 
 
 class DatasetPickerModel(QAbstractItemModel):
@@ -154,6 +156,8 @@ class DatasetPickerModel(QAbstractItemModel):
                                 if key in self._prepared.locations}
         self.state.votes = {key: value for key, value in self.state.votes.items()
                             if key in self._prepared.locations}
+        self.state.statuses = {key: value for key, value in self.state.statuses.items()
+                               if key in self._prepared.locations}
         self._checked_counts = [0] * len(self._prepared.groups)
         for key in self.state.checked_keys:
             self._checked_counts[self._prepared.locations[key][0]] += 1
@@ -230,6 +234,25 @@ class DatasetPickerModel(QAbstractItemModel):
             self.state.votes[key] = _Record(payload)
             index = self.index_for_key(key, 2)
             self.dataChanged.emit(index, index, [Qt.ItemDataRole.DisplayRole])
+
+    def set_statuses(self, statuses_by_key):
+        """Install successful status records; omitted keys keep prior results.
+
+        Unknown fields remain unknown for the importer's saved-status fallback.
+        Even an all-unknown record distinguishes a success from a failed fetch.
+        """
+        for key, payload in statuses_by_key.items():
+            if key in self._prepared.locations:
+                self.state.statuses[key] = _Record({
+                    name: payload.get(name) for name in
+                    ("status", "ranked", "beatmapset_status", "beatmapset_ranked")
+                })
+
+    def status_metadata(self):
+        """Detached, selected-only fetched status records keyed by local MD5."""
+        return {key[4:]: dict(self.state.statuses[key]) for key in self._prepared.keys
+                if key in self.state.checked_keys and key.startswith("md5:")
+                and key in self.state.statuses}
 
     def metadata_overrides(self):
         """Selected-only importer patches; key presence preserves null resets."""
@@ -383,6 +406,16 @@ class DatasetPickerModel(QAbstractItemModel):
                 f"MD5 {record.get('md5') or 'unknown'}",
                 str(record.get("path") or ""),
             ))
+        if role == Qt.ItemDataRole.FontRole and row is None:
+            font = QFont()
+            font.setBold(True)
+            return font
+        if role == Qt.ItemDataRole.ForegroundRole:
+            if row is None and index.column() == 1:
+                return QColor("#9ba3b6")
+            if row is not None and index.column() in (1, 2):
+                return QColor("#b8c0d4")
+            return None
         if role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole):
             return None
         if role == Qt.ItemDataRole.EditRole and (row is None or index.column() != 3):

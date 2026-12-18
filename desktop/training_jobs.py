@@ -912,6 +912,8 @@ class _DatasetImportThread(QThread):
                 metadata_overrides=request.get("metadata_overrides"),
                 api_metadata=request.get("api_metadata"),
                 tags_metadata=request.get("tags_metadata"),
+                status_metadata=request.get("status_metadata"),
+                apply_metadata_to_all_statuses=request.get("apply_metadata_to_all_statuses", False),
                 progress=self.progress.emit, cancel=self.cancel_event.is_set,
             )
         except Exception as exc:
@@ -988,8 +990,11 @@ class DatasetImportJob(QObject):
                            for value in selected_checksums)):
                 raise ValueError("Select at least one valid local difficulty checksum")
             selected_checksums = list(dict.fromkeys(value.lower() for value in selected_checksums))
+        if not isinstance(values.get("apply_metadata_to_all_statuses", False), bool):
+            raise ValueError("apply_metadata_to_all_statuses must be a Boolean")
+        apply_metadata_to_all_statuses = values.get("apply_metadata_to_all_statuses", False)
         extras = {}
-        for key in ("metadata_overrides", "api_metadata", "tags_metadata"):
+        for key in ("metadata_overrides", "api_metadata", "tags_metadata", "status_metadata"):
             value = values.get(key)
             if value is not None and not isinstance(value, dict):
                 raise ValueError(f"{key} must be an object")
@@ -1001,6 +1006,7 @@ class DatasetImportJob(QObject):
             "source_path": str(source_path), "dataset_path": str(output_path),
             "status": status, "mapper_id": mapper_id, "year": year,
             "selected_paths": selected_paths, "selected_checksums": selected_checksums,
+            "apply_metadata_to_all_statuses": apply_metadata_to_all_statuses,
             **extras,
         })
         self._thread = thread

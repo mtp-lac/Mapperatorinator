@@ -766,14 +766,36 @@ class DatasetImportJobTests(unittest.TestCase):
         songs = self.root / "osu" / "Songs"
         songs.mkdir(parents=True)
         observed = {}
+        entered = threading.Event()
+        release = threading.Event()
         tick = SimpleNamespace(stage="importing", current=1, total=2)
         summary = SimpleNamespace(maps_added=2, output=self.root / "dataset")
-        def importer(sources, output, **kwargs):
-            observed.update(sources=sources, output=output, thread=threading.get_ident(), **kwargs)
-            kwargs["progress"](tick)
+        def importer(sources, output, *, status, user_id, year, selected_checksums,
+                     metadata_overrides, api_metadata, tags_metadata, status_metadata,
+                     apply_metadata_to_all_statuses, progress, cancel):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("Test did not release importer")
+            observed.update(
+                sources=sources, output=output, thread=threading.get_ident(), status=status,
+                user_id=user_id, year=year, selected_checksums=selected_checksums,
+                metadata_overrides=metadata_overrides, api_metadata=api_metadata,
+                tags_metadata=tags_metadata, status_metadata=status_metadata,
+                apply_metadata_to_all_statuses=apply_metadata_to_all_statuses,
+            )
+            progress(tick)
             return summary
+        status_metadata = {"a" * 32: {"status": "pending", "ranked": 0}}
         self.module.import_dataset = importer
-        self.job.start(self.request())
+        request = self.request(
+            status_metadata=status_metadata, apply_metadata_to_all_statuses=True,
+        )
+        self.job.start(request)
+        try:
+            self.assertTrue(wait_until(entered.is_set))
+            status_metadata["a" * 32]["status"] = "loved"
+        finally:
+            release.set()
         self.assertTrue(self.job.running)
         self.assertTrue(wait_until(lambda: not self.job.running))
         self.assertNotEqual(observed["thread"], threading.get_ident())
@@ -781,6 +803,8 @@ class DatasetImportJobTests(unittest.TestCase):
         self.assertEqual(observed["status"], "ranked")
         self.assertEqual(observed["user_id"], 42)
         self.assertEqual(observed["year"], 2020)
+        self.assertEqual(observed["status_metadata"], {"a" * 32: {"status": "pending", "ranked": 0}})
+        self.assertIs(observed["apply_metadata_to_all_statuses"], True)
         self.assertEqual(self.progress, [tick])
         self.assertEqual(self.completed, [summary])
         self.assertFalse(self.failed)
@@ -798,6 +822,8 @@ class DatasetImportJobTests(unittest.TestCase):
         self.job.start(request)
         self.assertTrue(wait_until(lambda: not self.job.running))
         self.assertEqual(observed["status"], "ranked")
+        self.assertIsNone(observed["status_metadata"])
+        self.assertIs(observed["apply_metadata_to_all_statuses"], False)
         self.assertEqual(len(self.completed), 1)
         self.assertFalse(self.failed)
 
@@ -844,7 +870,14 @@ class DatasetImportJobTests(unittest.TestCase):
         self.assertFalse(self.failed)
 
     def test_invalid_source_and_metadata_fail_before_thread_start(self):
-        for changes in ({"source_type": "unsupported"}, {"mapper_id": "1.5"}, {"year": "10000"}, {"status": "unsupported"}, {"source_path": ""}):
+        for changes in (
+            {"source_type": "unsupported"}, {"mapper_id": "1.5"}, {"year": "10000"},
+            {"status": "unsupported"}, {"source_path": ""},
+            {"apply_metadata_to_all_statuses": "false"},
+            {"apply_metadata_to_all_statuses": 0},
+            {"apply_metadata_to_all_statuses": None},
+            {"status_metadata": []}, {"status_metadata": "invalid"},
+        ):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.job.start(self.request(**changes))
             self.assertFalse(self.job.running)
